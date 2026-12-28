@@ -1,0 +1,46 @@
+{
+  "pilot_seed": 42,
+  "final_seed": 456,
+  "target_train": 1548,
+  "target_val": 332,
+  "target_test": 331,
+  "actual_train": 1548,
+  "actual_val": 332,
+  "actual_test": 331,
+  "pilot_train_count": 80,
+  "pilot_val_count": 20,
+  "additional_train_count": 1468,
+  "additional_val_count": 312,
+  "total_synthetic": 2211,
+  "train_val_overlap": 0,
+  "train_test_overlap": 0,
+  "val_test_overlap": 0,
+  "train_distribution": {
+    "t-bone": 254,
+    "single": 44,
+    "rear-end": 556,
+    "sideswipe": 277,
+    "head-on": 417
+  },
+  "val_distribution": {
+    "head-on": 91,
+    "rear-end": 133,
+    "t-bone": 43,
+    "sideswipe": 58,
+    "single": 7
+  },
+  "train_weather_distribution": {
+    "night": 301,
+    "clear": 364,
+    "sunset": 324,
+    "wet": 314,
+    "rain": 245
+  },
+  "val_weather_distribution": {
+    "wet": 67,
+    "rain": 50,
+    "night": 76,
+    "clear": 69,
+    "sunset": 70
+  }
+}

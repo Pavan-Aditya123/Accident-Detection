@@ -1,0 +1,31 @@
+YOLO26 ACCIDENT BENCHMARK COMPARISON
+
+Dataset: ACCIDENT Benchmark
+Classes: Car, Truck, Bus, Motorcycle
+Image size: 640
+Epochs: 10
+Batch size: 32
+Seed: 42
+Train videos: 1548
+Validation videos: 332
+Held-out test videos: 331 (NOT evaluated)
+
+YOLO26n:
+Precision: 89.60%
+Recall: 69.71%
+mAP50: 76.96%
+mAP50-95: 57.70%
+Inference: 1.1 ms/image
+Training time: 93.34 minutes
+
+YOLO26s:
+Precision: 91.09%
+Recall: 76.44%
+mAP50: 83.13%
+mAP50-95: 65.39%
+Inference: 2.6 ms/image
+Training time: 164.21 minutes
+
+IMPORTANT:
+These are validation results after 10 epochs.
+The independent 331-video test split remains untouched.

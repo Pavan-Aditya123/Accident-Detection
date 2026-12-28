@@ -1,0 +1,17 @@
+# YOLO26s benchmark dataset configuration (4-class pilot variant)
+#
+# Points at the existing pilot_yolo_dataset images/labels for a one-epoch
+# hardware/speed benchmark. The pilot dataset's own data.yaml declares five
+# classes (including Van) and is deliberately left untouched; the pilot audit
+# report records zero Van objects, so IDs 0-3 cover every label in this split.
+# Class ids match the existing pilot labels; no dataset file was modified.
+
+path: D:\Projects\Accident detection\AI-Smart-Accident-Detection-System\pilot_yolo_dataset
+train: images/train
+val: images/val
+
+names:
+  0: Car
+  1: Truck
+  2: Bus
+  3: Motorcycle

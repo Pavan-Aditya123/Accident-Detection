@@ -12,11 +12,12 @@ let state = {
     activeView: 'highway',
     map: null,                 // Highway CCTV Monitoring Map
     markers: {},               // Highway Camera Markers
-    hospitalMap: null,         // Dedicated Hospital Emergency Route Map
-    hospitalMapMarkers: [],   // Hospital Map Markers
-    hospitalRoutePolyline: null,// OSRM Route Polyline
     activeIncidents: {},       // Map of alert_id -> accidentResult object for active incident cards
-    pendingAiResult: null      // Transient AI result before SEND ALERT is clicked
+    pendingAiResult: null,     // Transient AI result before NOTIFY POLICE is clicked
+    selectedPoliceIncident: null, // Currently selected incident in Police dashboard
+    selectedPoliceIncidentReportId: null, // Selected CEATC incident for one-report generation
+    policeReportGenerating: false, // Prevents simultaneous PDF requests
+    policeMap: null            // Police dashboard incident map
 };
 
 // Initialize application on DOM load
@@ -31,39 +32,45 @@ document.addEventListener('DOMContentLoaded', async () => {
     setInterval(fetchAlerts, 1500);
 });
 
-// View Switcher between Highway Authority & Hospital Dashboards
+// View Switcher between Highway Authority and Police Control Room Dashboards
 function switchDashboardView(view) {
     state.activeView = view;
     const highwayView = document.getElementById('view-highway-dashboard');
-    const hospitalView = document.getElementById('view-hospital-dashboard');
+    const policeView = document.getElementById('view-police-dashboard');
     const btnHighway = document.getElementById('nav-btn-highway');
-    const btnHospital = document.getElementById('nav-btn-hospital');
+    const btnPolice = document.getElementById('nav-btn-police');
+
+    // Reset all buttons to inactive state
+    const inactiveClass = "px-4 py-2 rounded-lg text-xs font-semibold flex items-center gap-2 transition-all text-slate-400 hover:text-slate-200 hover:bg-slate-800/60 relative";
 
     if (view === 'highway') {
         highwayView.classList.remove('hidden');
-        hospitalView.classList.add('hidden');
-        
+        policeView.classList.add('hidden');
+
         btnHighway.className = "px-4 py-2 rounded-lg text-xs font-semibold flex items-center gap-2 transition-all bg-blue-600 text-white shadow-md shadow-blue-600/30";
-        btnHospital.className = "px-4 py-2 rounded-lg text-xs font-semibold flex items-center gap-2 transition-all text-slate-400 hover:text-slate-200 hover:bg-slate-800/60 relative";
-        
+        btnPolice.className = inactiveClass;
+
         if (state.map) {
             setTimeout(() => state.map.invalidateSize(), 100);
         }
         renderHighwayAlertsList();
         renderActiveIncidentCards();
-    } else {
+    } else if (view === 'police') {
         highwayView.classList.add('hidden');
-        hospitalView.classList.remove('hidden');
-        
-        btnHospital.className = "px-4 py-2 rounded-lg text-xs font-semibold flex items-center gap-2 transition-all bg-rose-600 text-white shadow-md shadow-rose-600/30 relative";
-        btnHighway.className = "px-4 py-2 rounded-lg text-xs font-semibold flex items-center gap-2 transition-all text-slate-400 hover:text-slate-200 hover:bg-slate-800/60";
-        
-        initHospitalMap();
-        if (state.hospitalMap) {
-            setTimeout(() => state.hospitalMap.invalidateSize(), 100);
+        policeView.classList.remove('hidden');
+
+        btnPolice.className = "px-4 py-2 rounded-lg text-xs font-semibold flex items-center gap-2 transition-all bg-amber-600 text-white shadow-md shadow-amber-600/30 relative";
+        btnHighway.className = inactiveClass;
+
+        renderPoliceAlertsList();
+        if (state.selectedPoliceIncident) {
+            renderPoliceIncidentDetail(state.selectedPoliceIncident);
+            if (state.policeMap) {
+                setTimeout(() => state.policeMap.invalidateSize(), 100);
+            }
         }
-        renderHospitalAlertsFeed();
     }
+    if (window.lucide) lucide.createIcons();
 }
 
 // Reset Entire Emergency Workflow via Backend Endpoint
@@ -77,21 +84,6 @@ async function resetDemoWorkflow() {
         const data = await res.json();
         
         if (data.status === 'success') {
-            // Remove Hospital Map layers
-            if (state.hospitalMap) {
-                if (state.hospitalMapMarkers) {
-                    state.hospitalMapMarkers.forEach(m => state.hospitalMap.removeLayer(m));
-                }
-                if (state.hospitalRoutePolyline) {
-                    state.hospitalMap.removeLayer(state.hospitalRoutePolyline);
-                }
-            }
-            state.hospitalMapMarkers = [];
-            state.hospitalRoutePolyline = null;
-
-            const mapContainer = document.getElementById('hospital-map-container');
-            if (mapContainer) mapContainer.classList.add('hidden');
-
             // Reset camera statuses
             state.cameras.forEach(c => c.status = 'ONLINE');
             
@@ -118,7 +110,6 @@ async function resetDemoWorkflow() {
             selectCamera('C03');
             updateAlertTelemetryStats();
             renderHighwayAlertsList();
-            renderHospitalAlertsFeed();
 
             alert('✓ Demo environment successfully reset to initial state.');
         }
@@ -228,177 +219,6 @@ function updateHighwayMapMarkers() {
             state.markers[cam.id] = marker;
         }
     });
-}
-
-// Initialize Hospital Emergency Route Map
-function initHospitalMap() {
-    const mapElement = document.getElementById('hospital-emergency-map');
-    if (!mapElement || state.hospitalMap) return;
-
-    state.hospitalMap = L.map('hospital-emergency-map', {
-        center: [28.5, 77.2],
-        zoom: 9,
-        zoomControl: true
-    });
-
-    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
-        attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
-        maxZoom: 19
-    }).addTo(state.hospitalMap);
-}
-
-// Fetch OSRM Road-Following Route
-async function fetchAndRenderOsrmRoute(h_lat, h_lng, c_lat, c_lng) {
-    const url = `https://router.project-osrm.org/route/v1/driving/${h_lng},${h_lat};${c_lng},${c_lat}?overview=full&geometries=geojson`;
-    try {
-        const res = await fetch(url);
-        const data = await res.json();
-        if (data.code === 'Ok' && data.routes && data.routes.length > 0) {
-            const route = data.routes[0];
-            const coords = route.geometry.coordinates.map(pt => [pt[1], pt[0]]);
-            const distKm = (route.distance / 1000).toFixed(1);
-            const durationMin = Math.ceil(route.duration / 60);
-
-            return { coords, distKm, durationMin };
-        }
-    } catch (err) {
-        console.warn('OSRM routing request failed, falling back to direct line:', err);
-    }
-
-    // Fallback if OSRM endpoint fails
-    const distKm = calculateHaversineDistance(h_lat, h_lng, c_lat, c_lng).toFixed(1);
-    const durationMin = Math.ceil(parseFloat(distKm) * 2);
-    return {
-        coords: [[h_lat, h_lng], [c_lat, c_lng]],
-        distKm,
-        durationMin
-    };
-}
-
-// Calculate Haversine Distance
-function calculateHaversineDistance(lat1, lon1, lat2, lon2) {
-    const R = 6371;
-    const dLat = (lat2 - lat1) * Math.PI / 180;
-    const dLon = (lon2 - lon1) * Math.PI / 180;
-    const a = Math.sin(dLat/2) * Math.sin(dLat/2) +
-              Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) *
-              Math.sin(dLon/2) * Math.sin(dLon/2);
-    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
-    return R * c;
-}
-
-// Update Hospital Emergency Map for Active Alerts
-async function updateHospitalMapForAlerts() {
-    const card = document.getElementById('hospital-map-container');
-    if (!card) return;
-
-    if (state.alerts.length === 0) {
-        card.classList.add('hidden');
-        return;
-    }
-
-    card.classList.remove('hidden');
-    initHospitalMap();
-
-    if (state.hospitalMap) {
-        setTimeout(() => state.hospitalMap.invalidateSize(), 50);
-    }
-
-    // Clear previous hospital map markers & polylines
-    if (state.hospitalMapMarkers) {
-        state.hospitalMapMarkers.forEach(m => {
-            if (state.hospitalMap) state.hospitalMap.removeLayer(m);
-        });
-    }
-    state.hospitalMapMarkers = [];
-
-    if (state.hospitalRoutePolyline && state.hospitalMap) {
-        state.hospitalMap.removeLayer(state.hospitalRoutePolyline);
-        state.hospitalRoutePolyline = null;
-    }
-
-    const latestAlert = state.alerts[0]; // Most recent alert
-    const cam = state.cameras.find(c => c.id === latestAlert.camera_id) || { lat: 29.6857, lng: 76.9905 };
-    const h = latestAlert.hospital;
-
-    if (!h || !h.latitude || !h.longitude) return;
-
-    const c_lat = cam.lat;
-    const c_lng = cam.lng;
-    const h_lat = h.latitude;
-    const h_lng = h.longitude;
-
-    // 1. Hospital Marker 🏥
-    const hIcon = L.divIcon({
-        className: 'custom-camera-marker',
-        html: `<div class="marker-pin hospital"></div><div style="margin-top: 36px;" class="bg-rose-950/90 text-[10px] font-bold text-rose-200 px-2 py-0.5 rounded border border-rose-600 shadow font-mono truncate max-w-[140px]">🏥 ${h.name}</div>`,
-        iconSize: [30, 42],
-        iconAnchor: [15, 21]
-    });
-    const hMarker = L.marker([h_lat, h_lng], { icon: hIcon }).addTo(state.hospitalMap);
-    hMarker.bindPopup(`
-        <div class="p-2 text-slate-900">
-            <div class="font-bold text-xs uppercase text-rose-600">Dispatched Hospital</div>
-            <div class="font-bold text-sm text-slate-900">${h.name}</div>
-            <div class="text-xs text-slate-600 mt-1">Distance to Incident: <strong>${h.distance_km} km</strong></div>
-        </div>
-    `);
-    state.hospitalMapMarkers.push(hMarker);
-
-    // 2. Accident Location Marker 🚨
-    const accIcon = L.divIcon({
-        className: 'custom-camera-marker',
-        html: `<div class="marker-pin accident"></div><div style="margin-top: 36px;" class="bg-rose-600 text-[10px] font-bold text-white px-2 py-0.5 rounded border border-rose-400 shadow font-mono truncate">🚨 ACCIDENT (${latestAlert.camera_id})</div>`,
-        iconSize: [30, 42],
-        iconAnchor: [15, 21]
-    });
-    const accMarker = L.marker([c_lat, c_lng], { icon: accIcon }).addTo(state.hospitalMap);
-    accMarker.bindPopup(`
-        <div class="p-2 text-slate-900">
-            <div class="font-bold text-xs uppercase text-rose-600">Accident Location</div>
-            <div class="font-bold text-sm text-slate-900">${latestAlert.location}</div>
-            <div class="text-xs text-rose-600 font-bold">${latestAlert.accident_type} (${latestAlert.severity})</div>
-        </div>
-    `);
-    state.hospitalMapMarkers.push(accMarker);
-
-    // 3. Stationary Ambulance Marker 🚑 (Only when dispatched)
-    if (latestAlert.dispatch_status === 'dispatched') {
-        const ambIcon = L.divIcon({
-            className: 'custom-camera-marker',
-            html: `<div class="marker-pin ambulance"></div><div style="margin-top: 36px;" class="bg-cyan-950/90 text-[10px] font-bold text-cyan-300 px-1.5 py-0.5 rounded border border-cyan-500 shadow font-mono">🚑 AMBULANCE</div>`,
-            iconSize: [30, 42],
-            iconAnchor: [15, 21]
-        });
-        const ambMarker = L.marker([h_lat + 0.0002, h_lng + 0.0002], { icon: ambIcon }).addTo(state.hospitalMap);
-        ambMarker.bindPopup(`
-            <div class="p-2 text-slate-900">
-                <div class="font-bold text-xs uppercase text-cyan-600">Dispatched Ambulance</div>
-                <div class="font-bold text-sm text-slate-900">Location: ${h.name} Base</div>
-                <div class="text-xs text-slate-600">Status: Stationary (Live GPS tracking not active)</div>
-            </div>
-        `);
-        state.hospitalMapMarkers.push(ambMarker);
-    }
-
-    // 4. Fetch and draw OSRM Road Route
-    const routeInfo = await fetchAndRenderOsrmRoute(h_lat, h_lng, c_lat, c_lng);
-
-    state.hospitalRoutePolyline = L.polyline(routeInfo.coords, {
-        color: '#06b6d4',
-        weight: 5,
-        opacity: 0.9
-    }).addTo(state.hospitalMap);
-
-    state.hospitalMap.fitBounds(state.hospitalRoutePolyline.getBounds().pad(0.3));
-
-    const distEl = document.getElementById('hospital-route-distance');
-    const etaEl = document.getElementById('hospital-route-eta');
-    if (distEl) distEl.innerText = `Road Distance: ${routeInfo.distKm} km`;
-    if (etaEl) etaEl.innerText = `Est. Travel Time: ${routeInfo.durationMin} min`;
-
-    latestAlert.osrm_distance_km = routeInfo.distKm;
-    latestAlert.osrm_duration_min = routeInfo.durationMin;
 }
 
 // Update Camera Drawer Details
@@ -569,6 +389,106 @@ function updateHudStep(elementId, statusText, colorClass) {
     statusSpan.innerText = statusText;
 }
 
+// Minimal HTML escaper for safe rendering of warning messages and report text.
+function escapeHtml(value) {
+    return String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+// Resolve the first valid incident ID associated with a confirmed alert.
+function getFirstIncidentIdForAlert(alertId) {
+    if (!alertId || alertId === 'ALT-PENDING') return null;
+    const alertObj = Array.isArray(state.alerts)
+        ? state.alerts.find(a => a && (a.id === alertId || a.alert_id === alertId))
+        : null;
+    const ids = (alertObj && Array.isArray(alertObj.incident_ids))
+        ? alertObj.incident_ids.filter(id => typeof id === 'string' && id.trim().length > 0)
+        : [];
+    return ids.length > 0 ? ids[0] : null;
+}
+
+// Safely render separate insufficient-evidence candidate counts from backend
+// analysis results. These are never promoted to confirmed alerts, emergency
+// notifications, or police reports.
+function renderInsufficientEvidenceSummary(result) {
+    const ceatc = (result && typeof result.ceatc_result === 'object' && result.ceatc_result !== null)
+        ? result.ceatc_result
+        : {};
+    const singleCount = Number.isFinite(Number(ceatc.insufficient_single_vehicle))
+        ? Math.max(0, Number(ceatc.insufficient_single_vehicle))
+        : 0;
+    const multiCount = Number.isFinite(Number(ceatc.insufficient_multi_vehicle))
+        ? Math.max(0, Number(ceatc.insufficient_multi_vehicle))
+        : 0;
+    const totalCount = singleCount + multiCount;
+
+    return `
+        <div class="rounded-xl border border-slate-700 bg-slate-900/70 p-3 text-xs space-y-1.5" data-unverified-candidates="true">
+            <div class="flex items-center justify-between">
+                <span class="font-bold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
+                    <i data-lucide="help-circle" class="w-3.5 h-3.5 text-slate-400"></i>
+                    Unverified Candidates (Insufficient Evidence)
+                </span>
+                <span class="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-slate-800 text-slate-300 border border-slate-700">${totalCount} Total</span>
+            </div>
+            <div class="grid grid-cols-2 gap-2 text-[11px] text-slate-400">
+                <div>Single-vehicle: <span class="font-mono font-bold text-slate-200">${singleCount}</span></div>
+                <div>Multi-vehicle: <span class="font-mono font-bold text-slate-200">${multiCount}</span></div>
+            </div>
+            <p class="text-[10px] text-slate-500">Shown separately from confirmed accidents. Excluded from alerts, emergency notifications, and police reports.</p>
+        </div>
+    `;
+}
+
+// Safely render non-fatal analysis warnings (per-track errors and skipped
+// invalid/degenerate bounding boxes). Kept visually distinct from severity
+// badges, confirmed accidents, and fatal analysis failures.
+function renderAnalysisWarnings(result) {
+    const ceatc = (result && typeof result.ceatc_result === 'object' && result.ceatc_result !== null)
+        ? result.ceatc_result
+        : {};
+    const errors = Array.isArray(ceatc.errors)
+        ? ceatc.errors.map(e => String(e ?? '').trim()).filter(Boolean)
+        : [];
+    const rawSkipped = Number(ceatc.skipped_invalid_boxes);
+    const skippedCount = Number.isFinite(rawSkipped) && rawSkipped > 0
+        ? Math.floor(rawSkipped)
+        : 0;
+
+    if (errors.length === 0 && skippedCount === 0) {
+        return '';
+    }
+
+    const skippedHtml = skippedCount > 0
+        ? `<div class="text-[11px] text-amber-200/90">Skipped invalid/degenerate bounding boxes: <span class="font-mono font-bold">${skippedCount}</span></div>`
+        : '';
+
+    const errorsHtml = errors.length > 0
+        ? `<ul class="list-disc list-inside space-y-0.5 text-[11px] text-amber-200/90 max-h-24 overflow-y-auto">${
+            errors.map(err => `<li>${escapeHtml(err)}</li>`).join('')
+        }</ul>`
+        : '';
+
+    return `
+        <div class="rounded-xl border border-amber-500/40 bg-amber-950/20 p-3 text-xs space-y-1.5" data-analysis-warnings="true">
+            <div class="flex items-center justify-between">
+                <span class="font-bold uppercase tracking-wider text-amber-300 flex items-center gap-1.5">
+                    <i data-lucide="alert-circle" class="w-3.5 h-3.5 text-amber-400"></i>
+                    Analysis Warnings (Non-Fatal)
+                </span>
+                <span class="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-amber-500/10 text-amber-300 border border-amber-500/30">Partial</span>
+            </div>
+            ${skippedHtml}
+            ${errorsHtml}
+            <p class="text-[10px] text-slate-400">Non-fatal analysis warnings. These do not indicate a confirmed accident or a system-wide failure.</p>
+        </div>
+    `;
+}
+
 // Render AI Inference Results Card
 function renderAiResult(result) {
     const isAccident = result.accident_verified;
@@ -602,10 +522,21 @@ function renderAiResult(result) {
                         <div><span class="text-slate-500">Decision:</span> <span class="font-bold text-emerald-400">NORMAL TRAFFIC</span></div>
                     </div>
 
+                    ${renderInsufficientEvidenceSummary(result)}
+                    ${renderAnalysisWarnings(result)}
+
                     <div class="text-xs space-y-1.5">
-                        <span class="text-slate-400 font-semibold">Processed Output Video Stream:</span>
-                        <div class="rounded-xl overflow-hidden border border-slate-800 bg-black aspect-video">
-                            <video src="${result.output_video}" controls autoplay muted class="w-full h-full object-contain"></video>
+                        <span class="text-slate-400 font-semibold">${result.use_ceatc ? 'ANNOTATED VIDEO EVIDENCE (CEATC)' : 'PROCESSED OUTPUT VIDEO STREAM'}:</span>
+                        ${result.use_ceatc && result.annotated_video
+                            ? `<div class="rounded-xl overflow-hidden border border-slate-800 bg-black aspect-video">
+                                   <video src="${result.annotated_video}" controls autoplay muted class="w-full h-full object-contain"></video>
+                               </div>`
+                            : `<div class="rounded-xl border border-amber-500/40 bg-amber-950/30 p-3 text-xs font-semibold text-amber-300">
+                                   ANNOTATED VIDEO UNAVAILABLE — no annotated CEATC evidence file is associated with this analysis.
+                               </div>`}
+                        <div class="flex flex-wrap gap-2">
+                            <button onclick="openWatchVideoModal('${result.annotated_video || result.output_video}', '${result.alert_id || result.camera_id || 'AI-RESULT'}', 'ANNOTATED VIDEO EVIDENCE (CEATC)')" ${result.use_ceatc && result.annotated_video ? '' : 'disabled'} class="py-2 px-3 rounded-lg bg-blue-700 hover:bg-blue-600 text-xs font-bold text-white border border-blue-500 ${result.use_ceatc && result.annotated_video ? '' : 'opacity-50 cursor-not-allowed'}">WATCH ANNOTATED VIDEO</button>
+                            <button onclick="openWatchVideoModal('${result.original_video || result.output_video}', '${result.alert_id || result.camera_id || 'AI-RESULT'}', 'ORIGINAL CCTV VIDEO FOOTAGE')" class="py-2 px-3 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-bold text-slate-200 border border-slate-700">WATCH ORIGINAL VIDEO</button>
                         </div>
                     </div>
                 </div>
@@ -633,10 +564,10 @@ function renderActiveIncidentCards() {
     const container = document.getElementById('ai-result-container');
     if (!container) return;
 
-    // Active unacknowledged alert IDs from state.alerts
-    const activeAlertIds = new Set(state.alerts.filter(a => !a.acknowledged).map(a => a.id || a.alert_id));
+    // Active unacknowledged by police alert IDs from state.alerts
+    const activeAlertIds = new Set(state.alerts.filter(a => !a.police_acknowledged).map(a => a.id || a.alert_id));
 
-    // Purge any activeIncident whose alert_id has been acknowledged!
+    // Purge any activeIncident whose alert_id has been police acknowledged!
     Object.keys(state.activeIncidents).forEach(alertId => {
         if (!activeAlertIds.has(alertId)) {
             delete state.activeIncidents[alertId];
@@ -680,24 +611,25 @@ function renderActiveIncidentCards() {
     if (state.pendingAiResult) {
         if (!document.getElementById('pending-ai-result-card')) {
             const result = state.pendingAiResult;
-            const sevColor = result.severity === 'HIGH' ? 'text-rose-500 bg-rose-500/10 border-rose-500/40' : 'text-amber-400 bg-amber-500/10 border-amber-500/40';
+            const alertId = result.alert_id || 'ALT-PENDING';
+            const sevColor = result.severity === 'HIGH' ? 'text-rose-500 bg-rose-500/10 border-rose-500/40' : (result.severity === 'LOW' ? 'text-blue-400 bg-blue-500/10 border-blue-500/40' : 'text-amber-400 bg-amber-500/10 border-amber-500/40');
             const hospitalData = result.hospital;
             let hospitalText = (hospitalData && hospitalData.name) ? `${hospitalData.name} (${hospitalData.distance_km} km — ${hospitalData.source})` : "Nearest hospital location unavailable";
 
             const div = document.createElement('div');
             div.id = 'pending-ai-result-card';
-            div.className = 'bg-rose-950/40 border-2 border-rose-600/80 rounded-2xl p-5 shadow-2xl space-y-4 mb-4';
+            div.className = 'bg-amber-950/30 border-2 border-amber-500/70 rounded-2xl p-5 shadow-2xl space-y-4 mb-4';
             div.innerHTML = `
-                <div class="flex items-center justify-between border-b border-rose-600/40 pb-3">
+                <div class="flex items-center justify-between border-b border-amber-500/40 pb-3">
                     <div class="flex items-center space-x-3">
-                        <div class="w-10 h-10 rounded-xl bg-rose-600/30 flex items-center justify-center text-rose-500 border border-rose-500/50 shadow-lg shadow-rose-600/30">
+                        <div class="w-10 h-10 rounded-xl bg-amber-500/20 flex items-center justify-center text-amber-400 border border-amber-500/40 shadow-lg shadow-amber-500/20">
                             <i data-lucide="alert-triangle" class="w-6 h-6"></i>
                         </div>
                         <div>
-                            <h4 class="text-lg font-black tracking-tight text-rose-400 flex items-center gap-2">
-                                🔴 ACCIDENT CONFIRMED
+                            <h4 class="text-lg font-black tracking-tight text-amber-400 flex items-center gap-2">
+                                ⚠️ ACCIDENT DETECTED
                             </h4>
-                            <p class="text-xs text-slate-300">Verified by Intelligent Incident Assessment</p>
+                            <p class="text-xs text-slate-300">AI VERIFIED – POLICE VERIFICATION PENDING</p>
                         </div>
                     </div>
                     <span class="px-3 py-1 rounded-full text-xs font-black uppercase border ${sevColor}">
@@ -706,30 +638,46 @@ function renderActiveIncidentCards() {
                 </div>
 
                 <div class="grid grid-cols-2 gap-3 text-xs bg-slate-900/90 p-3 rounded-xl border border-slate-800">
-                    <div><span class="text-slate-400 font-medium">Camera:</span> <span class="font-bold text-slate-100">${result.camera_id}</span></div>
-                    <div><span class="text-slate-400 font-medium">Accident Type:</span> <span class="font-bold text-rose-400 font-mono">${result.accident_type}</span></div>
-                    <div class="col-span-2"><span class="text-slate-400 font-medium">Location:</span> <span class="font-medium text-slate-200 truncate">${result.location}</span></div>
-                    <div class="col-span-2"><span class="text-slate-400 font-medium">Nearest Hospital:</span> <span class="font-bold text-rose-400">${hospitalText}</span></div>
+                    <div><span class="text-slate-400 font-medium">Incident ID:</span> <span class="font-bold text-slate-100 font-mono">${alertId}</span></div>
+                    <div><span class="text-slate-400 font-medium">Camera ID:</span> <span class="font-bold text-slate-100">${result.camera_id}</span></div>
+                    <div><span class="text-slate-400 font-medium">Accident Type:</span> <span class="font-bold text-amber-400 font-mono">${result.accident_type}</span></div>
                     <div><span class="text-slate-400 font-medium">Confidence:</span> <span class="font-bold text-emerald-400">${(result.average_confidence * 100).toFixed(1)}%</span></div>
-                    <div><span class="text-slate-400 font-medium">Verification Status:</span> <span class="font-semibold text-emerald-400">Confirmed</span></div>
+                    <div class="col-span-2"><span class="text-slate-400 font-medium">Location:</span> <span class="font-medium text-slate-200 truncate">${result.location}</span></div>
+                    <div class="col-span-2"><span class="text-slate-400 font-medium">Nearest Hospital:</span> <span class="font-bold text-slate-300">${hospitalText}</span></div>
+                    <div class="col-span-2"><span class="text-slate-400 font-medium">Verification Status:</span> <span class="font-bold text-amber-400">PENDING POLICE VERIFICATION</span></div>
                 </div>
+
+                ${renderInsufficientEvidenceSummary(result)}
+                ${renderAnalysisWarnings(result)}
 
                 <div class="space-y-1.5" id="accident-video-section">
-                    <span class="text-xs text-slate-300 font-bold uppercase tracking-wider block">Accident Analysis Video Stream:</span>
-                    <div class="rounded-xl overflow-hidden border border-rose-600/40 bg-black aspect-video shadow-2xl">
-                        <video src="${result.output_video}" controls autoplay muted class="w-full h-full object-contain"></video>
-                    </div>
+                    <span class="text-xs text-slate-300 font-bold uppercase tracking-wider block">${result.use_ceatc ? 'Annotated Accident Video Evidence (CEATC)' : 'Accident Video Evidence'}:</span>
+                    ${result.use_ceatc && result.annotated_video
+                        ? `<div class="rounded-xl overflow-hidden border border-amber-500/40 bg-black aspect-video shadow-2xl">
+                               <video src="${result.annotated_video}" controls autoplay muted class="w-full h-full object-contain"></video>
+                           </div>`
+                        : `<div class="rounded-xl border border-amber-500/40 bg-amber-950/30 p-3 text-xs font-semibold text-amber-300">
+                               ANNOTATED VIDEO UNAVAILABLE — no annotated CEATC evidence file is associated with this incident.
+                           </div>`}
                 </div>
 
-                <div class="grid grid-cols-3 gap-2 pt-2">
-                    <button onclick="scrollToVideo('')" class="py-2 px-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-bold text-slate-200 border border-slate-700 flex items-center justify-center gap-1">
-                        <i data-lucide="play" class="w-3.5 h-3.5"></i> VIDEO
+                <div class="grid grid-cols-2 sm:grid-cols-5 gap-2 pt-2">
+                    <button onclick="openWatchVideoModal('${result.annotated_video || result.output_video}', '${alertId}', 'ANNOTATED VIDEO EVIDENCE (CEATC)')" ${result.use_ceatc && result.annotated_video ? '' : 'disabled'} class="py-2 px-2 rounded-lg bg-blue-700 hover:bg-blue-600 text-xs font-bold text-white border border-blue-500 ${result.use_ceatc && result.annotated_video ? '' : 'opacity-50 cursor-not-allowed'}">
+                        <i data-lucide="play-circle" class="w-3.5 h-3.5"></i> ANNOTATED
+                    </button>
+                    <button onclick="openWatchVideoModal('${result.original_video || result.output_video}', '${alertId}', 'ORIGINAL CCTV VIDEO FOOTAGE')" class="py-2 px-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-bold text-slate-200 border border-slate-700 flex items-center justify-center gap-1">
+                        <i data-lucide="film" class="w-3.5 h-3.5"></i> ORIGINAL
                     </button>
                     <button onclick="focusCameraMap('${result.camera_id}')" class="py-2 px-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-bold text-slate-200 border border-slate-700 flex items-center justify-center gap-1">
                         <i data-lucide="map-pin" class="w-3.5 h-3.5"></i> MAP
                     </button>
-                    <button onclick="sendEmergencyAlertFromAi('${encodeURIComponent(JSON.stringify(result))}')" class="py-2 px-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-xs font-bold text-white shadow-lg shadow-rose-600/30 flex items-center justify-center gap-1">
-                        <i data-lucide="send" class="w-3.5 h-3.5"></i> SEND ALERT
+                    ${(result.accident_verified === true && result.analysis_status !== 'failed' && alertId !== 'ALT-PENDING')
+                        ? `<button onclick="viewXaiReport('${escapeHtml(alertId)}', getFirstIncidentIdForAlert('${escapeHtml(alertId)}'))" class="py-2 px-2 rounded-lg bg-slate-700 hover:bg-slate-600 text-xs font-bold text-slate-100 border border-slate-500 flex items-center justify-center gap-1">
+                               <i data-lucide="file-search" class="w-3.5 h-3.5"></i> VIEW XAI REPORT
+                           </button>`
+                        : ''}
+                    <button id="btn-notify-police-action" onclick="notifyPoliceControlRoom('${alertId}')" class="py-2 px-2 rounded-lg bg-amber-600 hover:bg-amber-500 text-xs font-bold text-white shadow-lg shadow-amber-600/30 flex items-center justify-center gap-1">
+                        <i data-lucide="send" class="w-3.5 h-3.5"></i> NOTIFY POLICE
                     </button>
                 </div>
             `;
@@ -743,12 +691,47 @@ function renderActiveIncidentCards() {
         }
     }
 
-    // Render active incident cards bound to alert_id (only create if not already existing)
+    // Render active incident cards bound to alert_id
     incidentKeys.forEach(alertId => {
         const cardId = `ai-result-card-${alertId}`;
+        const incidentAlert = state.alerts.find(a => a.id === alertId || a.alert_id === alertId);
+        const currentStatus = incidentAlert ? incidentAlert.incident_status : 'AI_VERIFIED';
+
+        let headerTitle = "⚠️ ACCIDENT DETECTED";
+        let subTitle = "AI VERIFIED – POLICE VERIFICATION PENDING";
+        let headerColor = "text-amber-400";
+        let cardBorder = "border-amber-500/70 bg-amber-950/30";
+
+        if (currentStatus === 'SENT_TO_POLICE') {
+            headerTitle = "⚠️ ACCIDENT DETECTED";
+            subTitle = "POLICE VERIFICATION PENDING (SENT TO POLICE)";
+            headerColor = "text-amber-400";
+            cardBorder = "border-amber-500/70 bg-amber-950/30";
+        } else if (currentStatus === 'POLICE_CONFIRMED' || currentStatus === 'HOSPITAL_NOTIFIED') {
+            headerTitle = "🔴 ACCIDENT CONFIRMED BY POLICE";
+            subTitle = "HOSPITAL NOTIFIED";
+            headerColor = "text-emerald-400";
+            cardBorder = "border-emerald-500/70 bg-emerald-950/30";
+        } else if (currentStatus === 'POLICE_REJECTED') {
+            headerTitle = "✖ INCIDENT REJECTED";
+            subTitle = "POLICE REJECTED / FALSE DETECTION";
+            headerColor = "text-slate-400";
+            cardBorder = "border-slate-700 bg-slate-900/60";
+        } else if (currentStatus === 'RESPONSE_IN_PROGRESS') {
+            headerTitle = "🚑 RESPONSE IN PROGRESS";
+            subTitle = "POLICE CONFIRMED – HOSPITAL ACKNOWLEDGED";
+            headerColor = "text-blue-400";
+            cardBorder = "border-blue-500/70 bg-blue-950/30";
+        } else if (currentStatus === 'RESOLVED') {
+            headerTitle = "✓ INCIDENT RESOLVED";
+            subTitle = "EMERGENCY RESPONSE COMPLETED";
+            headerColor = "text-emerald-400";
+            cardBorder = "border-emerald-500/70 bg-emerald-950/30";
+        }
+
         if (!document.getElementById(cardId)) {
             const result = state.activeIncidents[alertId];
-            const sevColor = result.severity === 'HIGH' ? 'text-rose-500 bg-rose-500/10 border-rose-500/40' : 'text-amber-400 bg-amber-500/10 border-amber-500/40';
+            const sevColor = result.severity === 'HIGH' ? 'text-rose-500 bg-rose-500/10 border-rose-500/40' : (result.severity === 'LOW' ? 'text-blue-400 bg-blue-500/10 border-blue-500/40' : 'text-amber-400 bg-amber-500/10 border-amber-500/40');
             const hospitalData = result.hospital;
             let hospitalText = (hospitalData && hospitalData.name) ? `${hospitalData.name} (${hospitalData.distance_km} km — ${hospitalData.source})` : "Nearest hospital location unavailable";
 
@@ -756,18 +739,18 @@ function renderActiveIncidentCards() {
             div.id = cardId;
             div.setAttribute('data-alert-card', 'true');
             div.setAttribute('data-alert-id', alertId);
-            div.className = 'bg-rose-950/40 border-2 border-rose-600/80 rounded-2xl p-5 shadow-2xl space-y-4 mb-4';
+            div.className = `${cardBorder} border-2 rounded-2xl p-5 shadow-2xl space-y-4 mb-4`;
             div.innerHTML = `
-                <div class="flex items-center justify-between border-b border-rose-600/40 pb-3">
+                <div class="flex items-center justify-between border-b border-slate-700 pb-3">
                     <div class="flex items-center space-x-3">
-                        <div class="w-10 h-10 rounded-xl bg-rose-600/30 flex items-center justify-center text-rose-500 border border-rose-500/50 shadow-lg shadow-rose-600/30">
+                        <div class="w-10 h-10 rounded-xl bg-slate-800 flex items-center justify-center ${headerColor} border border-slate-700 shadow-lg">
                             <i data-lucide="alert-triangle" class="w-6 h-6"></i>
                         </div>
                         <div>
-                            <h4 class="text-lg font-black tracking-tight text-rose-400 flex items-center gap-2">
-                                🔴 ACCIDENT CONFIRMED
+                            <h4 class="text-lg font-black tracking-tight ${headerColor} flex items-center gap-2">
+                                ${headerTitle}
                             </h4>
-                            <p class="text-xs text-slate-300">Verified by Intelligent Incident Assessment</p>
+                            <p class="text-xs text-slate-300">${subTitle}</p>
                         </div>
                     </div>
                     <span class="px-3 py-1 rounded-full text-xs font-black uppercase border ${sevColor}">
@@ -776,28 +759,43 @@ function renderActiveIncidentCards() {
                 </div>
 
                 <div class="grid grid-cols-2 gap-3 text-xs bg-slate-900/90 p-3 rounded-xl border border-slate-800">
-                    <div><span class="text-slate-400 font-medium">Alert ID:</span> <span class="font-bold text-rose-400 font-mono">${alertId}</span></div>
-                    <div><span class="text-slate-400 font-medium">Camera:</span> <span class="font-bold text-slate-100">${result.camera_id}</span></div>
-                    <div><span class="text-slate-400 font-medium">Accident Type:</span> <span class="font-bold text-rose-400 font-mono">${result.accident_type}</span></div>
+                    <div><span class="text-slate-400 font-medium">Incident ID:</span> <span class="font-bold text-rose-400 font-mono">${alertId}</span></div>
+                    <div><span class="text-slate-400 font-medium">Camera ID:</span> <span class="font-bold text-slate-100">${result.camera_id}</span></div>
+                    <div><span class="text-slate-400 font-medium">Accident Type:</span> <span class="font-bold text-amber-400 font-mono">${result.accident_type}</span></div>
                     <div><span class="text-slate-400 font-medium">Confidence:</span> <span class="font-bold text-emerald-400">${(result.average_confidence * 100).toFixed(1)}%</span></div>
                     <div class="col-span-2"><span class="text-slate-400 font-medium">Location:</span> <span class="font-medium text-slate-200 truncate">${result.location}</span></div>
-                    <div class="col-span-2"><span class="text-slate-400 font-medium">Nearest Hospital:</span> <span class="font-bold text-rose-400">${hospitalText}</span></div>
+                    <div class="col-span-2"><span class="text-slate-400 font-medium">Nearest Hospital:</span> <span class="font-bold text-slate-300">${hospitalText}</span></div>
                 </div>
+
+                ${renderInsufficientEvidenceSummary(result)}
+                ${renderAnalysisWarnings(result)}
 
                 <div class="space-y-1.5" id="accident-video-section-${alertId}">
-                    <span class="text-xs text-slate-300 font-bold uppercase tracking-wider block">Accident Analysis Video Stream:</span>
-                    <div class="rounded-xl overflow-hidden border border-rose-600/40 bg-black aspect-video shadow-2xl">
-                        <video src="${result.output_video}" controls autoplay muted class="w-full h-full object-contain"></video>
-                    </div>
+                    <span class="text-xs text-slate-300 font-bold uppercase tracking-wider block">${result.use_ceatc ? 'Annotated Accident Video Evidence (CEATC)' : 'Accident Video Evidence'}:</span>
+                    ${result.use_ceatc && result.annotated_video
+                        ? `<div class="rounded-xl overflow-hidden border border-slate-700 bg-black aspect-video shadow-2xl">
+                               <video src="${result.annotated_video}" controls autoplay muted class="w-full h-full object-contain"></video>
+                           </div>`
+                        : `<div class="rounded-xl border border-amber-500/40 bg-amber-950/30 p-3 text-xs font-semibold text-amber-300">
+                               ANNOTATED VIDEO UNAVAILABLE — no annotated CEATC evidence file is associated with this incident.
+                           </div>`}
                 </div>
 
-                <div class="grid grid-cols-2 gap-2 pt-2">
-                    <button onclick="scrollToVideo('${alertId}')" class="py-2 px-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-bold text-slate-200 border border-slate-700 flex items-center justify-center gap-1">
-                        <i data-lucide="play" class="w-3.5 h-3.5"></i> VIDEO
+                <div class="grid grid-cols-4 gap-2 pt-2">
+                    <button onclick="openWatchVideoModal('${result.annotated_video || result.output_video}', '${alertId}', 'ANNOTATED VIDEO EVIDENCE (CEATC)')" ${result.use_ceatc && result.annotated_video ? '' : 'disabled'} class="py-2 px-2 rounded-lg bg-blue-700 hover:bg-blue-600 text-xs font-bold text-white border border-blue-500 ${result.use_ceatc && result.annotated_video ? '' : 'opacity-50 cursor-not-allowed'}">
+                        <i data-lucide="play-circle" class="w-3.5 h-3.5"></i> ANNOTATED
+                    </button>
+                    <button onclick="openWatchVideoModal('${result.original_video || result.output_video}', '${alertId}', 'ORIGINAL CCTV VIDEO FOOTAGE')" class="py-2 px-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-bold text-slate-200 border border-slate-700 flex items-center justify-center gap-1">
+                        <i data-lucide="film" class="w-3.5 h-3.5"></i> ORIGINAL
                     </button>
                     <button onclick="focusCameraMap('${result.camera_id}')" class="py-2 px-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-bold text-slate-200 border border-slate-700 flex items-center justify-center gap-1">
                         <i data-lucide="map-pin" class="w-3.5 h-3.5"></i> MAP
                     </button>
+                    ${(result.accident_verified === true && result.analysis_status !== 'failed' && alertId !== 'ALT-PENDING')
+                        ? `<button onclick="viewXaiReport('${escapeHtml(alertId)}', getFirstIncidentIdForAlert('${escapeHtml(alertId)}'))" class="py-2 px-2 rounded-lg bg-slate-700 hover:bg-slate-600 text-xs font-bold text-slate-100 border border-slate-500 flex items-center justify-center gap-1">
+                               <i data-lucide="file-search" class="w-3.5 h-3.5"></i> VIEW XAI REPORT
+                           </button>`
+                        : ''}
                 </div>
             `;
             container.appendChild(div);
@@ -823,45 +821,184 @@ function focusCameraMap(cameraId) {
     if (mapEl) mapEl.scrollIntoView({ behavior: 'smooth' });
 }
 
-// Send Emergency Alert to Backend & Hospital Dashboard
-async function sendEmergencyAlertFromAi(resultJsonEncoded) {
-    const result = JSON.parse(decodeURIComponent(resultJsonEncoded));
-    
-    const alertData = {
-        from: "National Highways Authority",
-        alert: "Road Accident Detected",
-        camera_id: result.camera_id,
-        location: result.location,
-        accident_type: result.accident_type,
-        severity: result.severity,
-        confidence: result.average_confidence,
-        video_url: result.output_video,
-        hospital: result.hospital,
-        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-    };
+// Open a full-screen modal to watch incident footage.
+// `videoLabel` makes the evidence source explicit: annotated CEATC footage is
+// never presented under the same label as the original camera footage.
+function openWatchVideoModal(videoUrl, incidentId, videoLabel = 'INCIDENT VIDEO FOOTAGE') {
+    // Remove any existing instance
+    const existing = document.getElementById('watch-video-modal');
+    if (existing) existing.remove();
+
+    const modal = document.createElement('div');
+    modal.id = 'watch-video-modal';
+    modal.className = 'fixed inset-0 bg-black/90 z-50 flex items-center justify-center p-4';
+    modal.innerHTML = `
+        <div class="bg-[#111827] border border-slate-700 rounded-2xl max-w-4xl w-full shadow-2xl flex flex-col overflow-hidden">
+            <div class="flex items-center justify-between px-5 py-3 border-b border-slate-800">
+                <div class="flex items-center gap-3">
+                    <div class="w-8 h-8 rounded-lg bg-blue-600/20 border border-blue-500/40 flex items-center justify-center text-blue-400">
+                        <i data-lucide="video" class="w-4 h-4"></i>
+                    </div>
+                    <div>
+                        <h3 class="text-sm font-bold text-slate-100">${videoLabel}</h3>
+                        <p class="text-xs text-slate-400">Incident ID: ${incidentId || '—'}</p>
+                    </div>
+                </div>
+                <button onclick="document.getElementById('watch-video-modal').remove()"
+                    class="p-2 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-slate-200 transition-colors">
+                    <i data-lucide="x" class="w-5 h-5"></i>
+                </button>
+            </div>
+            <div class="bg-black aspect-video flex items-center justify-center">
+                <video src="${videoUrl}" controls autoplay class="w-full h-full object-contain"></video>
+            </div>
+            <div class="px-5 py-3 border-t border-slate-800 flex justify-end">
+                <button onclick="document.getElementById('watch-video-modal').remove()"
+                    class="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-bold text-slate-200 border border-slate-700 flex items-center gap-2">
+                    <i data-lucide="x" class="w-4 h-4"></i> Close
+                </button>
+            </div>
+        </div>
+    `;
+
+    // Close on backdrop click
+    modal.addEventListener('click', (e) => {
+        if (e.target === modal) modal.remove();
+    });
+
+    document.body.appendChild(modal);
+    lucide.createIcons();
+}
+
+// View XAI Report for CEATC incidents
+async function viewXaiReport(alertId, incidentId = null) {
+    try {
+        // Build URL with optional incident_id query parameter
+        let url = `/api/xai-report/${encodeURIComponent(alertId)}`;
+        if (incidentId) {
+            url += `?incident_id=${encodeURIComponent(incidentId)}`;
+        }
+
+        const res = await fetch(url);
+        const data = await res.json();
+
+        if (data.status === 'success') {
+            // Create modal to display XAI report
+            const modal = document.createElement('div');
+            modal.className = 'fixed inset-0 bg-black/80 z-50 flex items-center justify-center p-4';
+            
+            // Build incident selector if multiple incidents available
+            let incidentSelector = '';
+            if (data.available_incidents && data.available_incidents.length > 1) {
+                const options = data.available_incidents.map(id => 
+                    `<option value="${id}" ${id === data.incident_id ? 'selected' : ''}>${id}</option>`
+                ).join('');
+                incidentSelector = `
+                    <div class="mb-4 flex items-center gap-3">
+                        <label class="text-xs font-semibold text-slate-300">Select Incident:</label>
+                        <select id="xai-incident-selector" class="bg-slate-900 border border-slate-700 text-slate-200 text-xs rounded-lg px-3 py-2 focus:outline-none focus:border-blue-500">
+                            ${options}
+                        </select>
+                    </div>
+                `;
+            }
+
+            modal.innerHTML = `
+                <div class="bg-[#111827] border border-slate-800 rounded-2xl max-w-4xl w-full max-h-[90vh] overflow-hidden shadow-2xl flex flex-col">
+                    <div class="flex items-center justify-between p-4 border-b border-slate-800">
+                        <div class="flex items-center gap-3">
+                            <div class="w-10 h-10 rounded-xl bg-blue-600/20 flex items-center justify-center text-blue-400 border border-blue-500/40">
+                                <i data-lucide="file-text" class="w-5 h-5"></i>
+                            </div>
+                            <div>
+                                <h3 class="text-lg font-bold text-slate-100">XAI Incident Report</h3>
+                                <p class="text-xs text-slate-400">Alert ID: ${escapeHtml(alertId)} | Incident ID: ${escapeHtml(data.incident_id)}</p>
+                            </div>
+                        </div>
+                        <button onclick="this.closest('.fixed').remove()" class="p-2 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-slate-200 transition-colors">
+                            <i data-lucide="x" class="w-5 h-5"></i>
+                        </button>
+                    </div>
+                    <div class="p-4 border-b border-slate-800">
+                        ${incidentSelector}
+                    </div>
+                    <div class="flex-1 overflow-auto p-6">
+                        <pre class="text-xs text-slate-300 whitespace-pre-wrap font-mono leading-relaxed">${escapeHtml(data.markdown_report)}</pre>
+                    </div>
+                    <div class="p-4 border-t border-slate-800 flex justify-end">
+                        <button onclick="this.closest('.fixed').remove()" class="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-bold text-slate-200 border border-slate-700 flex items-center gap-2">
+                            <i data-lucide="x" class="w-4 h-4"></i> Close Report
+                        </button>
+                    </div>
+                </div>
+            `;
+            document.body.appendChild(modal);
+            
+            // Add event listener for incident selector if present
+            const selector = modal.querySelector('#xai-incident-selector');
+            if (selector) {
+                selector.addEventListener('change', (e) => {
+                    const newIncidentId = e.target.value;
+                    modal.remove();
+                    viewXaiReport(alertId, newIncidentId);
+                });
+            }
+            
+            lucide.createIcons();
+        } else {
+            alert('Failed to load XAI report: ' + (data.detail || 'Unknown error'));
+        }
+    } catch (err) {
+        console.error('Error loading XAI report:', err);
+        alert('Unable to load XAI report. Please try again.');
+    }
+}
+
+// Notify Police Control Room - Send incident from Highway to Police
+async function notifyPoliceControlRoom(alertId) {
+    const targetId = alertId || (state.pendingAiResult ? state.pendingAiResult.alert_id : null);
+    if (!targetId && !state.pendingAiResult) {
+        alert('No incident result available to notify police.');
+        return;
+    }
+
+    const btnNotify = document.getElementById('btn-notify-police-action');
+    if (btnNotify) {
+        btnNotify.disabled = true;
+        btnNotify.className = "py-2 px-2 rounded-lg bg-slate-800 text-slate-500 text-xs font-bold border border-slate-700 flex items-center justify-center gap-1 cursor-not-allowed";
+        btnNotify.innerHTML = `<i data-lucide="clock" class="w-3.5 h-3.5"></i> SENT TO POLICE`;
+    }
 
     try {
-        const res = await fetch('/api/alerts', {
+        const res = await fetch(`/api/alerts/${targetId}/notify-police`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(alertData)
+            headers: { 'Content-Type': 'application/json' }
         });
 
         const data = await res.json();
         if (data.status === 'success' || data.success === true) {
-            const alertId = data.alert.id || data.alert.alert_id;
-            result.alert_id = alertId;
-            state.activeIncidents[alertId] = result;
-            state.pendingAiResult = null;
-            
+            if (state.pendingAiResult) {
+                const resObj = state.pendingAiResult;
+                const aId = data.alert.id || data.alert.alert_id || targetId;
+                resObj.alert_id = aId;
+                state.activeIncidents[aId] = resObj;
+                state.pendingAiResult = null;
+            }
+
             await fetchAlerts();
             renderActiveIncidentCards();
+            renderHighwayAlertsList();
 
-            alert(`🚨 EMERGENCY ALERT GENERATED!\n\nDestination: ${result.hospital && result.hospital.name ? result.hospital.name : 'Nearest Trauma Unit'}\n\nAlert ID: ${alertId}`);
-            switchDashboardView('hospital');
+            alert(`✓ Incident sent to Police Control Room\n\nIncident ID: ${targetId}\nPolice Verification: PENDING`);
         }
     } catch (err) {
-        console.error('Error sending alert:', err);
+        console.error('Error notifying police:', err);
+        alert("Unable to notify police. Please retry.");
+        if (btnNotify) {
+            btnNotify.disabled = false;
+            btnNotify.className = "py-2 px-2 rounded-lg bg-amber-600 hover:bg-amber-500 text-xs font-bold text-white shadow-lg shadow-amber-600/30 flex items-center justify-center gap-1";
+            btnNotify.innerHTML = `<i data-lucide="send" class="w-3.5 h-3.5"></i> NOTIFY POLICE`;
+        }
     }
 }
 
@@ -875,8 +1012,8 @@ async function fetchAlerts() {
             updateAlertTelemetryStats();
             renderHighwayAlertsList();
             renderActiveIncidentCards(); // Purge acknowledged accident result cards automatically
-            if (state.activeView === 'hospital') {
-                renderHospitalAlertsFeed();
+            if (state.activeView === 'police') {
+                renderPoliceAlertsList();
             }
         }
     } catch (err) {
@@ -885,37 +1022,61 @@ async function fetchAlerts() {
 }
 
 // Render Highway Authority Active Alerts Telemetry List
-// Requirements: Acknowledged alerts MUST be automatically filtered out/removed from Highway Authority active alerts list
+// Requirements: Show alerts sent to police, display their verification status
 function renderHighwayAlertsList() {
     const container = document.getElementById('highway-alerts-list');
     const badgeCount = document.getElementById('stat-alerts-count');
     const highwayBadge = document.getElementById('highway-alerts-count-badge');
     if (!container) return;
 
-    // Filter out acknowledged alerts so they leave the active Highway list
-    const activeAlerts = state.alerts.filter(alt => !alt.acknowledged);
+    // Show all alerts that have been sent to police
+    const sentToPoliceAlerts = state.alerts.filter(alt => alt.incident_status !== 'AI_DETECTED');
 
-    if (badgeCount) badgeCount.innerText = activeAlerts.length;
-    if (highwayBadge) highwayBadge.innerText = `${activeAlerts.length} Active Alert${activeAlerts.length !== 1 ? 's' : ''}`;
+    if (badgeCount) badgeCount.innerText = sentToPoliceAlerts.length;
+    if (highwayBadge) highwayBadge.innerText = `${sentToPoliceAlerts.length} Alert${sentToPoliceAlerts.length !== 1 ? 's' : ''}`;
 
-    if (activeAlerts.length === 0) {
+    if (sentToPoliceAlerts.length === 0) {
         container.innerHTML = `
             <div class="text-xs text-slate-500 p-3 bg-slate-900/40 rounded-xl text-center border border-slate-800">
-                NO ACTIVE ACCIDENT ALERTS
+                NO INCIDENTS SENT TO POLICE
             </div>
         `;
         return;
     }
 
-    container.innerHTML = activeAlerts.map(alt => {
+    container.innerHTML = sentToPoliceAlerts.map(alt => {
         const hName = alt.hospital && alt.hospital.name ? alt.hospital.name : 'Nearest Hospital';
-        
-        let statusBadge = `
-            <div class="p-2 rounded-lg bg-amber-950/40 border border-amber-500/40 text-amber-400 font-bold text-xs flex items-center justify-between">
-                <span class="flex items-center gap-1.5"><i data-lucide="clock" class="w-4 h-4 text-amber-400"></i> AWAITING HOSPITAL ACKNOWLEDGEMENT</span>
-                <span class="text-[10px] font-mono text-slate-400">Sent: ${alt.timestamp}</span>
-            </div>
-        `;
+
+        let statusBadge = '';
+        if (alt.incident_status === 'SENT_TO_POLICE') {
+            statusBadge = `
+                <div class="p-2 rounded-lg bg-amber-950/40 border border-amber-500/40 text-amber-400 font-bold text-xs flex items-center justify-between">
+                    <span class="flex items-center gap-1.5"><i data-lucide="clock" class="w-4 h-4 text-amber-400"></i> SENT TO POLICE</span>
+                    <span class="text-[10px] font-mono text-slate-400">Sent: ${alt.timestamp}</span>
+                </div>
+            `;
+        } else if (alt.incident_status === 'POLICE_CONFIRMED') {
+            statusBadge = `
+                <div class="p-2 rounded-lg bg-emerald-950/40 border border-emerald-500/40 text-emerald-400 font-bold text-xs flex items-center justify-between">
+                    <span class="flex items-center gap-1.5"><i data-lucide="check-circle-2" class="w-4 h-4 text-emerald-400"></i> POLICE CONFIRMED</span>
+                    <span class="text-[10px] font-mono text-slate-400">${alt.police_acknowledged_at || ''}</span>
+                </div>
+            `;
+        } else if (alt.incident_status === 'POLICE_REJECTED') {
+            statusBadge = `
+                <div class="p-2 rounded-lg bg-slate-950/40 border border-slate-600/40 text-slate-400 font-bold text-xs flex items-center justify-between">
+                    <span class="flex items-center gap-1.5"><i data-lucide="x-circle" class="w-4 h-4 text-slate-400"></i> POLICE REJECTED</span>
+                    <span class="text-[10px] font-mono text-slate-400">${alt.police_rejected_at || ''}</span>
+                </div>
+            `;
+        } else {
+            statusBadge = `
+                <div class="p-2 rounded-lg bg-blue-950/40 border border-blue-500/40 text-blue-400 font-bold text-xs flex items-center justify-between">
+                    <span class="flex items-center gap-1.5"><i data-lucide="activity" class="w-4 h-4 text-blue-400"></i> ${alt.incident_status}</span>
+                    <span class="text-[10px] font-mono text-slate-400">${alt.timestamp}</span>
+                </div>
+            `;
+        }
 
         return `
             <div class="p-3 rounded-xl border border-slate-800 bg-slate-900/60 space-y-2">
@@ -943,223 +1104,494 @@ function updateCameraTelemetryStats() {
 }
 
 function updateAlertTelemetryStats() {
-    const activeCount = state.alerts.filter(a => !a.acknowledged).length;
-    document.getElementById('stat-alerts-count').innerText = activeCount;
+    const sentToPoliceCount = state.alerts.filter(a => a.incident_status !== 'AI_DETECTED').length;
+    document.getElementById('stat-alerts-count').innerText = sentToPoliceCount;
     document.getElementById('stat-incidents-count').innerText = state.alerts.length;
 
-    const badge = document.getElementById('hospital-badge-count');
-    if (badge) {
-        const unackCount = state.alerts.filter(a => !a.acknowledged).length;
-        if (unackCount > 0) {
-            badge.innerText = unackCount;
-            badge.classList.remove('hidden');
+    const hospitalBadge = document.getElementById('hospital-badge-count');
+    if (hospitalBadge) {
+        const policeConfirmedCount = state.alerts.filter(a => a.incident_status === 'POLICE_CONFIRMED' && !a.acknowledged).length;
+        if (policeConfirmedCount > 0) {
+            hospitalBadge.innerText = policeConfirmedCount;
+            hospitalBadge.classList.remove('hidden');
         } else {
-            badge.classList.add('hidden');
+            hospitalBadge.classList.add('hidden');
+        }
+    }
+
+    const policeBadge = document.getElementById('police-badge-count');
+    if (policeBadge) {
+        const pendingPoliceCount = state.alerts.filter(a => a.incident_status === 'SENT_TO_POLICE').length;
+        if (pendingPoliceCount > 0) {
+            policeBadge.innerText = pendingPoliceCount;
+            policeBadge.classList.remove('hidden');
+        } else {
+            policeBadge.classList.add('hidden');
         }
     }
 }
 
-/// Render Hospital Emergency Dashboard Alerts Feed (DOM-preserving to prevent video resets during polling)
-function renderHospitalAlertsFeed() {
-    const feedContainer = document.getElementById('hospital-alerts-feed');
-    const feedCount = document.getElementById('hospital-alert-feed-count');
-    if (!feedContainer) return;
+// Render Police Control Room Incoming Incidents List
+function renderPoliceAlertsList() {
+    const container = document.getElementById('police-alerts-list');
+    const feedCount = document.getElementById('police-alert-feed-count');
+    if (!container) return;
 
-    if (feedCount) feedCount.innerText = `${state.alerts.length} Alerts Received`;
+    // Show incidents awaiting verification and incidents already confirmed by
+    // police; confirmed entries remain selectable so their reports can be
+    // generated and downloaded after confirmation.
+    const policeIncidents = state.alerts.filter(alt =>
+        alt.incident_status === 'SENT_TO_POLICE' || alt.incident_status === 'POLICE_CONFIRMED');
+    const pendingIncidents = policeIncidents;
 
-    if (state.alerts.length === 0) {
-        feedContainer.innerHTML = `
-            <div id="hospital-empty-state" class="bg-[#111827] border border-slate-800 rounded-2xl p-12 text-center flex flex-col items-center justify-center space-y-3">
-                <div class="w-14 h-14 rounded-full bg-slate-900 border border-slate-800 flex items-center justify-center text-slate-600">
-                    <i data-lucide="bell-off" class="w-7 h-7"></i>
-                </div>
-                <h4 class="text-base font-bold text-slate-300">NO INCOMING HIGHWAY ACCIDENT ALERTS</h4>
-                <p class="text-xs text-slate-500 max-w-md">When an accident is confirmed on the Highway Authority Dashboard, an emergency dispatch alert will appear here in real-time.</p>
+    if (feedCount) feedCount.innerText = `${pendingIncidents.length} Incident${pendingIncidents.length !== 1 ? 's' : ''}`;
+
+    if (pendingIncidents.length === 0) {
+        container.innerHTML = `
+            <div class="text-xs text-slate-500 p-3 bg-slate-900/40 rounded-xl text-center border border-slate-800">
+                NO PENDING INCIDENTS
             </div>
         `;
-        const card = document.getElementById('hospital-map-container');
-        if (card) card.classList.add('hidden');
-        lucide.createIcons();
         return;
     }
 
-    // If alerts exist, remove empty state if present
-    const emptyState = document.getElementById('hospital-empty-state');
-    if (emptyState) emptyState.remove();
+    container.innerHTML = pendingIncidents.map(alt => {
+        const sevColor = alt.severity === 'HIGH' ? 'text-rose-400' : (alt.severity === 'LOW' ? 'text-blue-400' : 'text-amber-400');
+        const isSelected = state.selectedPoliceIncident && (state.selectedPoliceIncident.id === alt.id || state.selectedPoliceIncident.alert_id === alt.id);
 
-    // Update Emergency Response Map on Hospital Dashboard
-    updateHospitalMapForAlerts();
+        return `
+            <div onclick="selectPoliceIncident('${alt.id}')" class="p-3 rounded-xl border ${isSelected ? 'border-amber-500 bg-amber-950/30' : 'border-slate-800 bg-slate-900/60 hover:border-slate-700'} cursor-pointer transition-all space-y-2">
+                <div class="flex items-center justify-between text-xs">
+                    <span class="font-bold text-slate-200">${alt.id}</span>
+                    <span class="${sevColor} font-mono font-bold">${alt.severity}</span>
+                </div>
+                <div class="text-xs text-slate-400 flex items-center justify-between">
+                    <span>${alt.camera_id}</span>
+                    <span class="text-slate-300">${alt.accident_type}</span>
+                </div>
+                <div class="text-[10px] text-amber-400 font-semibold flex items-center justify-between">
+                    <span>Status: ${alt.incident_status === 'POLICE_CONFIRMED' ? 'CONFIRMED — REPORT READY' : 'PENDING VERIFICATION'}</span>
+                    <span>${alt.timestamp}</span>
+                </div>
+            </div>
+        `;
+    }).join('');
 
-    const headerTitle = document.getElementById('hospital-header-title');
-    if (headerTitle && state.alerts.length > 0) {
-        const latestHospital = state.alerts[0].hospital;
-        if (latestHospital && latestHospital.name) {
-            headerTitle.innerText = `${latestHospital.name.toUpperCase()} — EMERGENCY DEPT`;
+    lucide.createIcons();
+}
+
+// Select Police Incident for Review
+function selectPoliceIncident(alertId) {
+    const incident = state.alerts.find(a => a.id === alertId || a.alert_id === alertId);
+    if (!incident) return;
+
+    state.selectedPoliceIncident = incident;
+    renderPoliceAlertsList();
+    renderPoliceIncidentDetail(incident);
+}
+
+// Render Police Incident Detail Card
+function renderPoliceIncidentDetail(incident) {
+    const detailCard = document.getElementById('police-incident-detail-card');
+    const emptyState = document.getElementById('police-empty-state');
+
+    if (!incident) {
+        detailCard.classList.add('hidden');
+        emptyState.classList.remove('hidden');
+        return;
+    }
+
+    detailCard.classList.remove('hidden');
+    emptyState.classList.add('hidden');
+
+    // Update incident details
+    document.getElementById('police-incident-id').innerText = `INCIDENT #${incident.id}`;
+    document.getElementById('police-incident-status').innerText =
+        incident.incident_status === 'POLICE_CONFIRMED'
+            ? 'Status: CONFIRMED BY POLICE'
+            : 'Status: Pending Verification';
+    document.getElementById('police-incident-severity').innerText = `SEVERITY: ${incident.severity}`;
+    document.getElementById('police-incident-camera').innerText = incident.camera_id;
+    document.getElementById('police-incident-location').innerText = incident.location;
+    document.getElementById('police-incident-type').innerText = incident.accident_type;
+    document.getElementById('police-incident-confidence').innerText = `${(incident.confidence * 100).toFixed(1)}%`;
+    document.getElementById('police-incident-time').innerText = incident.timestamp;
+
+    // Set the embedded player to the annotated CEATC video only. The original
+    // video remains available through its dedicated ORIGINAL VIDEO button and
+    // is never silently substituted for annotated evidence.
+    const videoEl = document.getElementById('police-incident-video');
+    const videoLabelEl = document.getElementById('police-incident-video-label');
+    const videoUnavailableEl = document.getElementById('police-incident-video-unavailable');
+    if (videoEl) {
+        videoEl.src = incident.annotated_video_url || '';
+        videoEl.classList.toggle('hidden', !incident.annotated_video_url);
+    }
+    if (videoLabelEl) {
+        videoLabelEl.innerHTML = '<i data-lucide="video" class="w-3.5 h-3.5 text-blue-400"></i> ANNOTATED ACCIDENT FOOTAGE (CEATC)';
+    }
+    if (videoUnavailableEl) {
+        videoUnavailableEl.classList.toggle('hidden', Boolean(incident.annotated_video_url));
+    }
+
+    // Inject Watch Video / Original Video / Generate Report buttons into the
+    // verification-actions row on first render, then update their state each
+    // time an incident is selected.
+    const rejectBtn = document.getElementById('btn-police-reject');
+    if (rejectBtn) {
+        // Inject Watch Video button (annotated CEATC output) if not yet present
+        if (!document.getElementById('btn-police-watch-video')) {
+            const watchBtn = document.createElement('button');
+            watchBtn.id = 'btn-police-watch-video';
+            watchBtn.className = 'hidden px-5 py-2.5 rounded-xl text-xs font-bold transition-all flex items-center gap-2 bg-blue-700 hover:bg-blue-600 text-white border border-blue-500 shadow-lg shadow-blue-700/30';
+            watchBtn.innerHTML = '<i data-lucide="play-circle" class="w-4 h-4"></i> WATCH ANNOTATED VIDEO';
+            rejectBtn.parentElement.insertBefore(watchBtn, rejectBtn);
+        }
+        // Inject Original Video button alongside the annotated video
+        if (!document.getElementById('btn-police-watch-original')) {
+            const originalBtn = document.createElement('button');
+            originalBtn.id = 'btn-police-watch-original';
+            originalBtn.className = 'hidden px-5 py-2.5 rounded-xl text-xs font-bold transition-all flex items-center gap-2 bg-slate-700 hover:bg-slate-600 text-white border border-slate-500 shadow-lg shadow-slate-700/30';
+            originalBtn.innerHTML = '<i data-lucide="film" class="w-4 h-4"></i> ORIGINAL VIDEO';
+            rejectBtn.parentElement.insertBefore(originalBtn, rejectBtn);
+        }
+        // Inject View XAI Report button if not yet present
+        if (!document.getElementById('btn-police-view-xai')) {
+            const xaiBtn = document.createElement('button');
+            xaiBtn.id = 'btn-police-view-xai';
+            xaiBtn.className = 'hidden px-5 py-2.5 rounded-xl text-xs font-bold transition-all flex items-center gap-2 bg-slate-700 hover:bg-slate-600 text-slate-100 border border-slate-500 shadow-lg shadow-slate-700/30';
+            xaiBtn.innerHTML = '<i data-lucide="file-search" class="w-4 h-4"></i> VIEW XAI REPORT';
+            rejectBtn.parentElement.insertBefore(xaiBtn, rejectBtn);
+        }
+        // Inject the single post-confirmation GENERATE REPORT button.
+        if (!document.getElementById('btn-police-generate-report')) {
+            const reportBtn = document.createElement('button');
+            reportBtn.id = 'btn-police-generate-report';
+            reportBtn.className = 'hidden px-5 py-2.5 rounded-xl text-xs font-bold transition-all flex items-center gap-2 bg-indigo-700 hover:bg-indigo-600 text-white border border-indigo-500 shadow-lg shadow-indigo-700/30';
+            reportBtn.innerHTML = '<i data-lucide="file-down" class="w-4 h-4"></i> GENERATE REPORT';
+            rejectBtn.parentElement.insertBefore(reportBtn, rejectBtn);
+        }
+        // Inject a selector for the exact CEATC incident when an alert carries
+        // multiple incidents. One click then generates exactly one PDF.
+        if (!document.getElementById('police-report-incident-selector')) {
+            const selector = document.createElement('select');
+            selector.id = 'police-report-incident-selector';
+            selector.className = 'hidden bg-slate-900 border border-indigo-500/50 text-indigo-200 text-xs rounded-xl px-3 py-2.5 focus:outline-none focus:border-indigo-400';
+            rejectBtn.parentElement.insertBefore(selector, rejectBtn);
         }
     }
 
-    const currentAlertIds = new Set(state.alerts.map(a => a.id || a.alert_id));
-
-    // Remove cards for alerts that are no longer in state.alerts
-    const existingCards = feedContainer.querySelectorAll('[data-hospital-card="true"]');
-    existingCards.forEach(cardEl => {
-        const cardAlertId = cardEl.getAttribute('data-alert-id');
-        if (cardAlertId && !currentAlertIds.has(cardAlertId)) {
-            cardEl.remove();
-        }
-    });
-
-    state.alerts.forEach(alt => {
-        const alertId = alt.id || alt.alert_id;
-        const cardId = `hospital-alert-card-${alertId}`;
-        let cardEl = document.getElementById(cardId);
-
-        let statusBadge = "";
-        if (alt.dispatch_status === 'dispatched') {
-            statusBadge = `<span class="px-3 py-1 rounded-full text-xs font-bold bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 flex items-center gap-1.5"><i data-lucide="ambulance" class="w-3.5 h-3.5"></i> EMERGENCY TEAM DISPATCHED</span>`;
-        } else if (alt.acknowledged) {
-            statusBadge = `<span class="px-3 py-1 rounded-full text-xs font-bold bg-emerald-500/20 text-emerald-400 border border-emerald-500/40 flex items-center gap-1.5"><i data-lucide="check-circle-2" class="w-3.5 h-3.5"></i> ALERT ACKNOWLEDGED</span>`;
+    // Wire up Watch Video button. It plays the exact annotated CEATC MP4 and
+    // stays hidden when no annotated file is associated with the incident;
+    // the original video has its own separate button.
+    const watchVideoBtn = document.getElementById('btn-police-watch-video');
+    if (watchVideoBtn) {
+        if (incident.annotated_video_url) {
+            watchVideoBtn.classList.remove('hidden');
+            watchVideoBtn.onclick = () => openWatchVideoModal(
+                incident.annotated_video_url, incident.id,
+                'ANNOTATED VIDEO EVIDENCE (CEATC)');
         } else {
-            statusBadge = `<span class="px-3 py-1 rounded-full text-xs font-bold bg-rose-500/20 text-rose-400 border border-rose-500/40 flex items-center gap-1.5"><i data-lucide="bell-ring" class="w-3.5 h-3.5"></i> NEW ALERT RECEIVED</span>`;
+            watchVideoBtn.classList.add('hidden');
         }
+    }
 
-        const sevBadgeClass = alt.severity === 'HIGH' ? 'bg-rose-500/20 text-rose-400 border-rose-500/40' : 'bg-amber-500/20 text-amber-400 border-amber-500/40';
-        const hData = alt.hospital;
-        const hName = (hData && hData.name) ? `${hData.name} (${hData.distance_km} km)` : "Nearest hospital location unavailable";
-
-        if (cardEl) {
-            // Card already exists in DOM — UPDATE IN PLACE WITHOUT TOUCHING VIDEO PLAYER!
-            const badgeContainer = cardEl.querySelector(`#hospital-status-badge-container-${alertId}`);
-            if (badgeContainer) badgeContainer.innerHTML = statusBadge;
-
-            const dispatchBox = cardEl.querySelector(`#hospital-dispatch-info-${alertId}`);
-            if (dispatchBox) {
-                if (alt.dispatch_status === 'dispatched') {
-                    dispatchBox.classList.remove('hidden');
-                    const etaSpan = cardEl.querySelector(`#dispatch-eta-${alertId}`);
-                    if (etaSpan) etaSpan.innerText = `Road Travel Time: ${alt.osrm_duration_min || alt.eta_minutes || 5} min`;
-                    const distSpan = cardEl.querySelector(`#dispatch-dist-${alertId}`);
-                    if (distSpan) distSpan.innerText = `${alt.osrm_distance_km || (hData && hData.distance_km) || '2.5'} km`;
-                } else {
-                    dispatchBox.classList.add('hidden');
-                }
-            }
-
-            const btnAck = cardEl.querySelector(`#btn-ack-${alertId}`);
-            if (btnAck) {
-                btnAck.disabled = !!alt.acknowledged;
-                btnAck.className = `px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 ${alt.acknowledged ? 'bg-slate-800 text-slate-500 cursor-not-allowed border border-slate-700' : 'bg-emerald-600 hover:bg-emerald-500 text-white shadow-lg shadow-emerald-600/20 border border-emerald-500'}`;
-                const span = btnAck.querySelector('span');
-                if (span) span.innerText = alt.acknowledged ? '✓ ALERT ACKNOWLEDGED' : 'ACKNOWLEDGE ALERT';
-            }
-
-            const btnDispatch = cardEl.querySelector(`#btn-dispatch-${alertId}`);
-            if (btnDispatch) {
-                btnDispatch.disabled = (alt.dispatch_status === 'dispatched');
-                btnDispatch.className = `px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 ${alt.dispatch_status === 'dispatched' ? 'bg-slate-800 text-slate-500 cursor-not-allowed border border-slate-700' : 'bg-rose-600 hover:bg-rose-500 text-white shadow-lg shadow-rose-600/30 border border-rose-500'}`;
-                const span = btnDispatch.querySelector('span');
-                if (span) span.innerText = (alt.dispatch_status === 'dispatched') ? '🚑 EMERGENCY TEAM DISPATCHED' : 'DISPATCH EMERGENCY TEAM';
-            }
-
-            lucide.createIcons();
+    // Wire up Original Video button (kept separate from the annotated video)
+    const watchOriginalBtn = document.getElementById('btn-police-watch-original');
+    if (watchOriginalBtn) {
+        if (incident.original_video_url || incident.video_url) {
+            watchOriginalBtn.classList.remove('hidden');
+            watchOriginalBtn.onclick = () => openWatchVideoModal(
+                incident.original_video_url || incident.video_url, incident.id,
+                'ORIGINAL CCTV VIDEO FOOTAGE');
         } else {
-            // Create brand new card node
-            cardEl = document.createElement('div');
-            cardEl.id = cardId;
-            cardEl.setAttribute('data-hospital-card', 'true');
-            cardEl.setAttribute('data-alert-id', alertId);
-            cardEl.className = 'bg-[#111827] border-2 border-rose-900/60 hover:border-rose-600/80 rounded-2xl p-5 shadow-2xl space-y-4 transition-colors mb-4';
-
-            cardEl.innerHTML = `
-                <div class="flex flex-col md:flex-row md:items-center justify-between gap-3 border-b border-slate-800 pb-3">
-                    <div class="flex items-center space-x-3">
-                        <div class="w-10 h-10 rounded-xl bg-rose-600/20 border border-rose-500/40 flex items-center justify-center text-rose-500">
-                            <i data-lucide="siren" class="w-6 h-6"></i>
-                        </div>
-                        <div>
-                            <div class="flex items-center space-x-2">
-                                <span class="text-xs font-bold text-rose-400 uppercase">🔴 NEW HIGHWAY ACCIDENT ALERT</span>
-                                <span class="text-[10px] font-mono text-slate-500">ID: ${alertId}</span>
-                            </div>
-                            <p class="text-xs text-slate-300">From: <strong class="text-slate-100">${alt.from}</strong> &bull; Received: <strong class="text-slate-200">${alt.timestamp}</strong></p>
-                        </div>
-                    </div>
-                    <div id="hospital-status-badge-container-${alertId}">${statusBadge}</div>
-                </div>
-
-                <!-- Alert Information Grid -->
-                <div class="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs bg-slate-900/90 p-3 rounded-xl border border-slate-800">
-                    <div><span class="text-slate-500 block">Camera ID</span> <span class="font-bold text-slate-200 text-sm">${alt.camera_id}</span></div>
-                    <div><span class="text-slate-500 block">Highway Location</span> <span class="font-medium text-slate-300 truncate">${alt.location}</span></div>
-                    <div><span class="text-slate-500 block">Accident Type</span> <span class="font-mono text-rose-400 font-bold">${alt.accident_type}</span></div>
-                    <div><span class="text-slate-500 block">Severity Level</span> <span class="font-bold px-2 py-0.5 rounded text-[11px] inline-block border ${sevBadgeClass}">${alt.severity}</span></div>
-                    <div class="col-span-2 md:col-span-4 border-t border-slate-800/80 pt-2"><span class="text-slate-500">Nearest OpenStreetMap Hospital Destination:</span> <span class="font-bold text-rose-400">${hName}</span></div>
-                </div>
-
-                <!-- Processed Accident Video Player -->
-                <div class="space-y-1.5">
-                    <span class="text-xs font-semibold text-slate-300 flex items-center gap-1.5">
-                        <i data-lucide="video" class="w-3.5 h-3.5 text-blue-400"></i> ACCIDENT FOOTAGE EVIDENCE
-                    </span>
-                    <div class="rounded-xl overflow-hidden border border-slate-800 bg-black aspect-video flex items-center justify-center">
-                        <video src="${alt.video_url}" controls autoplay muted playsinline class="w-full h-full object-contain"
-                            onerror="this.onerror=null; this.parentNode.innerHTML='<div class=\\'p-6 text-center text-xs text-rose-400 font-medium flex items-center justify-center gap-2\\'><i data-lucide=\\'alert-triangle\\' class=\\'w-4 h-4\\'></i> Unable to load accident footage video.</div>'; lucide.createIcons();"></video>
-                    </div>
-                </div>
-
-                <!-- Dispatch Info Box -->
-                <div id="hospital-dispatch-info-${alertId}" class="${alt.dispatch_status === 'dispatched' ? '' : 'hidden'}">
-                    <div class="p-3 bg-cyan-950/40 border border-cyan-500/40 rounded-xl space-y-1 text-xs">
-                        <div class="flex items-center justify-between font-bold text-cyan-300">
-                            <span class="flex items-center gap-2"><i data-lucide="ambulance" class="w-4 h-4 text-cyan-400"></i> 🚑 EMERGENCY TEAM DISPATCHED</span>
-                            <span id="dispatch-eta-${alertId}">Road Travel Time: ${alt.osrm_duration_min || alt.eta_minutes || 5} min</span>
-                        </div>
-                        <div class="text-slate-300 text-[11px] space-y-0.5">
-                            <div><strong>AMBULANCE TRACKING:</strong> <span class="text-amber-400 font-mono">LIVE TRACKING NOT ACTIVE</span> — Current Location: Hospital</div>
-                            <div>Hospital Base: <strong>${(hData && hData.name) ? hData.name : 'Hospital'}</strong> &bull; Road Distance: <strong id="dispatch-dist-${alertId}">${alt.osrm_distance_km || (hData && hData.distance_km) || '2.5'} km</strong></div>
-                        </div>
-                    </div>
-                </div>
-
-                <!-- Action Controls -->
-                <div class="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-800">
-                    <div class="text-xs text-slate-400 flex items-center gap-2">
-                        <i data-lucide="users" class="w-3.5 h-3.5 text-slate-500"></i>
-                        <span>Recipients: <strong>${(hData && hData.name) ? hData.name : 'Emergency Hospital'}</strong>, <strong>Highway Patrol</strong></span>
-                    </div>
-
-                    <div class="flex items-center space-x-2">
-                        <button id="btn-ack-${alertId}" onclick="updateAlertStatus('${alertId}', 'ACKNOWLEDGED')" 
-                            ${alt.acknowledged ? 'disabled' : ''}
-                            class="px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 ${alt.acknowledged ? 'bg-slate-800 text-slate-500 cursor-not-allowed border border-slate-700' : 'bg-emerald-600 hover:bg-emerald-500 text-white shadow-lg shadow-emerald-600/20 border border-emerald-500'}">
-                            <i data-lucide="check-circle-2" class="w-4 h-4"></i>
-                            <span>${alt.acknowledged ? '✓ ALERT ACKNOWLEDGED' : 'ACKNOWLEDGE ALERT'}</span>
-                        </button>
-                        <button id="btn-dispatch-${alertId}" onclick="updateAlertStatus('${alertId}', 'DISPATCHED')" 
-                            ${alt.dispatch_status === 'dispatched' ? 'disabled' : ''}
-                            class="px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 ${alt.dispatch_status === 'dispatched' ? 'bg-slate-800 text-slate-500 cursor-not-allowed border border-slate-700' : 'bg-rose-600 hover:bg-rose-500 text-white shadow-lg shadow-rose-600/30 border border-rose-500'}">
-                            <i data-lucide="ambulance" class="w-4 h-4"></i>
-                            <span>${alt.dispatch_status === 'dispatched' ? '🚑 EMERGENCY TEAM DISPATCHED' : 'DISPATCH EMERGENCY TEAM'}</span>
-                        </button>
-                    </div>
-                </div>
-            `;
-            feedContainer.appendChild(cardEl);
-            lucide.createIcons();
-            const vid = cardEl.querySelector('video');
-            if (vid) {
-                logVideoState(vid, `Hospital Alert Card Created (${alertId})`);
-                vid.addEventListener('play', () => logVideoState(vid, `Hospital Alert Card Play (${alertId})`));
-            }
+            watchOriginalBtn.classList.add('hidden');
         }
-    });
+    }
+
+    // Hide verification actions after police confirmation. The confirmed status
+    // text above replaces the CONFIRM INCIDENT button, repeated confirmation is
+    // prevented, and GENERATE REPORT remains available.
+    const confirmedByPolice = incident.incident_status === 'POLICE_CONFIRMED';
+    const confirmActionBtn = document.getElementById('btn-police-confirm');
+    if (confirmActionBtn) {
+        confirmActionBtn.classList.toggle('hidden', confirmedByPolice);
+        confirmActionBtn.disabled = confirmedByPolice;
+    }
+    if (rejectBtn) {
+        rejectBtn.classList.toggle('hidden', confirmedByPolice);
+        rejectBtn.disabled = confirmedByPolice;
+    }
+
+    // Populate the incident-specific report selector. The GENERATE REPORT button
+    // always targets exactly the selected CEATC incident; it never loops over
+    // every incident attached to the alert.
+    const reportSelector = document.getElementById('police-report-incident-selector');
+    const incidentIds = Array.isArray(incident.incident_ids) ? incident.incident_ids : [];
+    if (reportSelector) {
+        if (incident.incident_status === 'POLICE_CONFIRMED' && incidentIds.length > 1) {
+            reportSelector.classList.remove('hidden');
+            reportSelector.innerHTML = incidentIds.map(id =>
+                `<option value="${id}">${id}</option>`).join('');
+            const preferredId = state.selectedPoliceIncidentReportId &&
+                incidentIds.includes(state.selectedPoliceIncidentReportId)
+                ? state.selectedPoliceIncidentReportId
+                : incidentIds[0];
+            reportSelector.value = preferredId;
+            state.selectedPoliceIncidentReportId = preferredId;
+            reportSelector.onchange = () => {
+                state.selectedPoliceIncidentReportId = reportSelector.value;
+            };
+        } else {
+            reportSelector.classList.add('hidden');
+            reportSelector.onchange = null;
+            state.selectedPoliceIncidentReportId = incidentIds[0] || null;
+        }
+    }
+
+    // Wire the VIEW XAI REPORT button for confirmed incidents that carry valid
+    // incident IDs (hidden for failed analyses or alerts without incident IDs).
+    const viewXaiBtn = document.getElementById('btn-police-view-xai');
+    if (viewXaiBtn) {
+        const alertId = incident.id || incident.alert_id;
+        const canViewXai = Boolean(alertId)
+            && incident.incident_status !== 'ANALYSIS_FAILED'
+            && incidentIds.length > 0;
+        if (canViewXai) {
+            viewXaiBtn.classList.remove('hidden');
+            viewXaiBtn.onclick = () => {
+                const selectedIncidentId = (state.selectedPoliceIncidentReportId &&
+                    incidentIds.includes(state.selectedPoliceIncidentReportId))
+                    ? state.selectedPoliceIncidentReportId
+                    : incidentIds[0];
+                viewXaiReport(alertId, selectedIncidentId);
+            };
+        } else {
+            viewXaiBtn.classList.add('hidden');
+            viewXaiBtn.onclick = null;
+        }
+    }
+
+    // Wire the single GENERATE REPORT button. It appears only after police
+    // confirmation and generates/downloads exactly one selected PDF report.
+    const generateReportBtn = document.getElementById('btn-police-generate-report');
+    if (generateReportBtn) {
+        const hasIncidentReports = incidentIds.length > 0;
+        if (incident.incident_status === 'POLICE_CONFIRMED' && hasIncidentReports) {
+            generateReportBtn.classList.remove('hidden');
+            // Assignment (not addEventListener) replaces any prior handler and
+            // therefore cannot accumulate duplicate listeners across re-renders.
+            generateReportBtn.onclick = () => generatePoliceReports(incident);
+        } else {
+            generateReportBtn.classList.add('hidden');
+            generateReportBtn.onclick = null;
+        }
+    }
+
+    // Initialize police map
+    initPoliceMap(incident);
+
+    lucide.createIcons();
 }
 
-// Update Alert Status in Backend (Acknowledge / Dispatch)
+// Initialize Police Dashboard Incident Map
+function initPoliceMap(incident) {
+    const mapElement = document.getElementById('police-incident-map');
+    if (!mapElement) return;
+
+    // Remove existing map if any
+    if (state.policeMap) {
+        state.policeMap.remove();
+        state.policeMap = null;
+    }
+
+    const cam = state.cameras.find(c => c.id === incident.camera_id) || state.cameras[2];
+
+    state.policeMap = L.map('police-incident-map', {
+        center: [cam.lat, cam.lng],
+        zoom: 13,
+        zoomControl: true
+    });
+
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+        maxZoom: 19
+    }).addTo(state.policeMap);
+
+    // Add accident location marker
+    const accIcon = L.divIcon({
+        className: 'custom-camera-marker',
+        html: `<div class="marker-pin accident"></div><div style="margin-top: 36px;" class="bg-rose-600 text-[10px] font-bold text-white px-2 py-0.5 rounded border border-rose-400 shadow font-mono">🚨 ACCIDENT</div>`,
+        iconSize: [30, 42],
+        iconAnchor: [15, 21]
+    });
+    L.marker([cam.lat, cam.lng], { icon: accIcon }).addTo(state.policeMap);
+}
+
+// Generate and download exactly one permanent PDF investigation form for the
+// CEATC incident currently selected in the Police Control Room. The function
+// never iterates over every incident attached to the alert.
+async function generatePoliceReports(incident) {
+    if (state.policeReportGenerating) return;
+
+    const alertId = incident.id || incident.alert_id;
+    const incidentIds = Array.isArray(incident.incident_ids) ? incident.incident_ids : [];
+    const incidentId = (state.selectedPoliceIncidentReportId &&
+        incidentIds.includes(state.selectedPoliceIncidentReportId))
+        ? state.selectedPoliceIncidentReportId
+        : incidentIds[0];
+
+    if (!alertId) {
+        alert('Unable to generate report: missing alert ID.');
+        return;
+    }
+    if (!incidentId) {
+        alert('Unable to generate report: no CEATC incident report is selected for this alert.');
+        return;
+    }
+
+    const button = document.getElementById('btn-police-generate-report');
+    const originalLabel = button ? button.innerHTML : null;
+    state.policeReportGenerating = true;
+    if (button) {
+        button.disabled = true;
+        button.innerHTML = '<i data-lucide="loader" class="w-4 h-4"></i> GENERATING...';
+        lucide.createIcons();
+    }
+
+    try {
+        const url = `/api/xai-report/${encodeURIComponent(alertId)}/pdf?incident_id=${encodeURIComponent(incidentId)}`;
+        const res = await fetch(url);
+
+        if (!res.ok) {
+            let detail = `HTTP ${res.status}`;
+            try {
+                const errorData = await res.json();
+                if (errorData && errorData.detail) detail = errorData.detail;
+            } catch (_) { /* non-JSON error body */ }
+            alert(`Unable to generate PDF report for incident ${incidentId}:\n${detail}`);
+            return;
+        }
+
+        const blob = await res.blob();
+        if (!blob || blob.size === 0) {
+            alert(`Report data for incident ${incidentId} is unavailable; no file was downloaded.`);
+            return;
+        }
+
+        const disposition = res.headers.get('content-disposition') || '';
+        const match = disposition.match(/filename="?([^";]+)"?/i);
+        const fallbackName = `Police_Investigation_Form_${String(incidentId).replace(/[^A-Za-z0-9_.-]+/g, '_')}.pdf`;
+        const downloadName = (match && match[1]) ? match[1] : fallbackName;
+
+        const link = document.createElement('a');
+        link.href = URL.createObjectURL(blob);
+        link.download = downloadName;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(link.href), 5000);
+    } catch (err) {
+        console.error('Error generating police report PDF:', err);
+        alert('Unable to generate the PDF report. Please try again.');
+    } finally {
+        state.policeReportGenerating = false;
+        if (button) {
+            button.disabled = false;
+            button.innerHTML = originalLabel || '<i data-lucide="file-down" class="w-4 h-4"></i> GENERATE REPORT';
+            lucide.createIcons();
+        }
+    }
+}
+
+// Police Confirm Incident
+async function policeConfirmIncident() {
+    if (!state.selectedPoliceIncident) return;
+
+    // Prevent repeated confirmation of an already police-confirmed incident.
+    if (state.selectedPoliceIncident.incident_status === 'POLICE_CONFIRMED') {
+        renderPoliceIncidentDetail(state.selectedPoliceIncident);
+        return;
+    }
+
+    const alertId = state.selectedPoliceIncident.id || state.selectedPoliceIncident.alert_id;
+    const confirmBtn = document.getElementById('btn-police-confirm');
+    if (confirmBtn) {
+        confirmBtn.disabled = true;
+    }
+
+    try {
+        const res = await fetch(`/api/alerts/${alertId}/police-confirm`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' }
+        });
+
+        const data = await res.json();
+        if (res.ok && (data.status === 'success' || data.success === true)) {
+            // Keep the confirmed incident selected, refresh it from the alert
+            // store, and re-render its detail card so the POLICE CONFIRMED
+            // status and GENERATE REPORT button persist across refreshes.
+            await fetchAlerts();
+            const refreshed = state.alerts.find(a =>
+                a.id === alertId || a.alert_id === alertId);
+            state.selectedPoliceIncident =
+                refreshed || data.alert || state.selectedPoliceIncident;
+            renderPoliceAlertsList();
+            renderPoliceIncidentDetail(state.selectedPoliceIncident);
+
+            alert(`✓ INCIDENT CONFIRMED BY POLICE\n\nHospital has been notified.\nIncident ID: ${alertId}\nYou can now generate the incident report.`);
+        } else {
+            if (confirmBtn) confirmBtn.disabled = false;
+            alert("Unable to confirm incident. Please retry.");
+        }
+    } catch (err) {
+        console.error('Error confirming incident:', err);
+        if (confirmBtn) confirmBtn.disabled = false;
+        alert("Unable to confirm incident. Please retry.");
+    }
+}
+
+// Police Reject Incident
+async function policeRejectIncident() {
+    if (!state.selectedPoliceIncident) return;
+
+    if (!confirm("Are you sure you want to reject this incident as a false detection?")) {
+        return;
+    }
+
+    const alertId = state.selectedPoliceIncident.id || state.selectedPoliceIncident.alert_id;
+
+    try {
+        const res = await fetch(`/api/alerts/${alertId}/police-reject`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' }
+        });
+
+        const data = await res.json();
+        if (res.ok && (data.status === 'success' || data.success === true)) {
+            state.selectedPoliceIncident = null;
+            await fetchAlerts();
+            renderPoliceAlertsList();
+
+            // Hide detail card, show empty state
+            document.getElementById('police-incident-detail-card').classList.add('hidden');
+            document.getElementById('police-empty-state').classList.remove('hidden');
+
+            alert(`✓ INCIDENT REJECTED BY POLICE\n\nMarked as false detection.\nIncident ID: ${alertId}`);
+        } else {
+            alert("Unable to reject incident. Please retry.");
+        }
+    } catch (err) {
+        console.error('Error rejecting incident:', err);
+        alert("Unable to reject incident. Please retry.");
+    }
+}
+
+// Update Alert Status in Backend (Acknowledge / Resolve)
 async function updateAlertStatus(alertId, action) {
-    let endpoint = `/api/alerts/${alertId}/acknowledge`;
-    if (action === 'DISPATCHED') {
-        endpoint = `/api/alerts/${alertId}/dispatch`;
+    let endpoint = `/api/alerts/${alertId}/hospital-acknowledge`;
+    if (action === 'RESOLVED' || action === 'DISPATCHED') {
+        endpoint = `/api/alerts/${alertId}/resolve`;
     }
 
     try {
@@ -1179,12 +1611,11 @@ async function updateAlertStatus(alertId, action) {
             await fetchAlerts();
             renderHighwayAlertsList();
             renderActiveIncidentCards();
-            renderHospitalAlertsFeed();
         } else {
-            alert("Unable to acknowledge alert. Please retry.");
+            alert("Unable to update alert status. Please retry.");
         }
     } catch (err) {
         console.error(`Error updating alert ${action}:`, err);
-        alert("Unable to acknowledge alert. Please retry.");
+        alert("Unable to update alert status. Please retry.");
     }
 }

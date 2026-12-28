@@ -7,3 +7,16 @@ ultralytics
 # Data Processing
 numpy
 pillow
+
+# Video Processing
+imageio-ffmpeg
+
+# Web Server
+fastapi
+uvicorn
+python-multipart
+
+# Frontend (for dashboard)
+# These are loaded via CDN in production, but useful for local development
+# tailwindcss
+# leaflet

@@ -1,0 +1,8 @@
+path: /kaggle/working/accident_yolo
+train: images/train
+val: images/val
+names:
+  0: Car
+  1: Truck
+  2: Bus
+  3: Motorcycle

@@ -1,0 +1,19 @@
+# YOLO26s vehicle detection configuration (4-class variant)
+#
+# Derived from the validated full_yolo_dataset extraction. The fifth dataset
+# class (4: Van) has zero labeled objects across train and val, so this config
+# exposes exactly the four populated classes: Car, Truck, Bus, Motorcycle.
+# Class ids match the existing labels; no label or dataset file was changed.
+#
+# Training images: <path>/images/train
+# Validation images: <path>/images/val
+
+path: D:\Projects\Accident detection\AI-Smart-Accident-Detection-System\full_yolo_dataset
+train: images/train
+val: images/val
+
+names:
+  0: Car
+  1: Truck
+  2: Bus
+  3: Motorcycle

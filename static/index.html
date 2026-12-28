@@ -30,7 +30,7 @@
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
     <!-- Custom CSS -->
-    <link rel="stylesheet" href="/static/css/styles.css">
+    <link rel="stylesheet" href="/static/css/styles.css?v=2026">
     <!-- Lucide Icons -->
     <script src="https://unpkg.com/lucide@latest"></script>
 </head>
@@ -90,18 +90,18 @@
 
             <!-- View Switcher Navigation Tabs -->
             <nav class="flex p-1 bg-slate-900 border border-slate-800 rounded-xl space-x-1">
-                <button id="nav-btn-highway" onclick="switchDashboardView('highway')" 
+                <button id="nav-btn-highway" onclick="switchDashboardView('highway')"
                     class="px-4 py-2 rounded-lg text-xs font-semibold flex items-center gap-2 transition-all bg-blue-600 text-white shadow-md shadow-blue-600/30">
                     <i data-lucide="layout-dashboard" class="w-4 h-4"></i>
                     HIGHWAY AUTHORITY
                 </button>
-                <button id="nav-btn-hospital" onclick="switchDashboardView('hospital')" 
+                <button id="nav-btn-police" onclick="switchDashboardView('police')"
                     class="px-4 py-2 rounded-lg text-xs font-semibold flex items-center gap-2 transition-all text-slate-400 hover:text-slate-200 hover:bg-slate-800/60 relative">
-                    <i data-lucide="cross" class="w-4 h-4 text-rose-500"></i>
-                    HOSPITAL EMERGENCY
-                    <span id="hospital-badge-count" class="hidden absolute -top-1 -right-1 px-1.5 py-0.5 bg-rose-600 text-white text-[10px] font-black rounded-full">0</span>
+                    <i data-lucide="shield" class="w-4 h-4 text-amber-500"></i>
+                    POLICE CONTROL ROOM
+                    <span id="police-badge-count" class="hidden absolute -top-1 -right-1 px-1.5 py-0.5 bg-amber-600 text-white text-[10px] font-black rounded-full">0</span>
                 </button>
-                <button onclick="resetDemoWorkflow()" 
+                <button onclick="resetDemoWorkflow()"
                     class="px-3 py-2 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-all bg-slate-800 hover:bg-rose-950/60 hover:text-rose-400 text-slate-400 border border-slate-700">
                     <i data-lucide="rotate-ccw" class="w-3.5 h-3.5"></i>
                     RESET DEMO
@@ -165,7 +165,7 @@
                 <div class="bg-[#111827] border border-slate-800 rounded-2xl p-4 shadow-xl space-y-3">
                     <div class="text-xs font-bold text-slate-400 uppercase tracking-wider flex items-center justify-between border-b border-slate-800 pb-2">
                         <span class="flex items-center gap-2"><i data-lucide="activity" class="w-4 h-4 text-blue-400"></i> HIGHWAY EMERGENCY RESPONSE STATUS</span>
-                        <span id="highway-alerts-count-badge" class="text-[11px] font-mono text-slate-400">0 Active Alerts</span>
+                        <span id="highway-alerts-count-badge" class="text-[11px] font-mono text-slate-400">0</span>
                     </div>
                     <div id="highway-alerts-list" class="space-y-2">
                         <div class="text-xs text-slate-500 p-3 bg-slate-900/40 rounded-xl text-center border border-slate-800">
@@ -234,7 +234,7 @@
                     <!-- VIDEO PREVIEW CONTAINER -->
                     <div id="video-preview-wrapper" class="hidden space-y-2">
                         <div class="flex items-center justify-between text-xs">
-                            <span class="text-slate-400 font-medium">Selected Video Stream Preview</span>
+                            <span class="text-slate-400 font-medium">SELECTED ORIGINAL CCTV STREAM (PRE-ANALYSIS)</span>
                             <span id="selected-video-name" class="text-blue-400 font-mono text-[11px] truncate max-w-[180px]">5.mp4</span>
                         </div>
                         <div class="relative rounded-xl overflow-hidden border border-slate-800 bg-black aspect-video flex items-center justify-center">
@@ -243,11 +243,13 @@
                     </div>
 
                     <!-- ANALYZE FOR ACCIDENT ACTION BUTTON -->
-                    <button id="btn-analyze" onclick="triggerAccidentAnalysis()" disabled
-                        class="w-full py-3 px-4 rounded-xl text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-2 transition-all bg-slate-800 text-slate-500 cursor-not-allowed border border-slate-700">
-                        <i data-lucide="play-circle" class="w-4 h-4"></i>
-                        ANALYZE FOR ACCIDENT
-                    </button>
+                    <div class="space-y-2">
+                        <button id="btn-analyze" onclick="triggerAccidentAnalysis()" disabled
+                            class="w-full py-3 px-4 rounded-xl text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-2 transition-all bg-slate-800 text-slate-500 cursor-not-allowed border border-slate-700">
+                            <i data-lucide="play-circle" class="w-4 h-4"></i>
+                            ANALYZE FOR ACCIDENT
+                        </button>
+                    </div>
 
                 </div>
 
@@ -292,69 +294,140 @@
         </div>
 
         <!-- ======================================================================= -->
-        <!-- VIEW B: HOSPITAL EMERGENCY DASHBOARD -->
+        <!-- VIEW B: POLICE CONTROL ROOM DASHBOARD -->
         <!-- ======================================================================= -->
-        <div id="view-hospital-dashboard" class="hidden flex-1 flex-col space-y-5">
-            
-            <!-- Hospital Header Banner -->
-            <div class="bg-gradient-to-r from-rose-950/40 via-[#111827] to-slate-900 border border-rose-900/40 rounded-2xl p-5 shadow-2xl flex flex-col md:flex-row items-center justify-between gap-4">
+        <div id="view-police-dashboard" class="hidden flex-1 flex-col space-y-5">
+
+            <!-- Police Header Banner -->
+            <div class="bg-gradient-to-r from-amber-950/40 via-[#111827] to-slate-900 border border-amber-900/40 rounded-2xl p-5 shadow-2xl flex flex-col md:flex-row items-center justify-between gap-4">
                 <div class="flex items-center space-x-4">
-                    <div class="w-12 h-12 rounded-xl bg-rose-600/20 border border-rose-500/40 flex items-center justify-center text-rose-500">
-                        <i data-lucide="cross" class="w-7 h-7"></i>
+                    <div class="w-12 h-12 rounded-xl bg-amber-600/20 border border-amber-500/40 flex items-center justify-center text-amber-500">
+                        <i data-lucide="shield" class="w-7 h-7"></i>
                     </div>
                     <div>
                         <div class="flex items-center space-x-2">
-                            <span class="text-xs font-bold text-rose-400 uppercase tracking-widest">TRAUMA & EMERGENCY RESPONSE TERMINAL</span>
-                            <span class="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">DISPATCH READY</span>
+                            <span class="text-xs font-bold text-amber-400 uppercase tracking-widest">POLICE CONTROL ROOM</span>
+                            <span class="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">VERIFICATION ACTIVE</span>
                         </div>
-                        <h2 id="hospital-header-title" class="text-xl font-black text-slate-100 uppercase">EMERGENCY TRAUMA RESPONSE TERMINAL</h2>
-                        <p class="text-xs text-slate-400">Direct alert synchronization with National Highways Authority AI Detection Network</p>
+                        <h2 class="text-xl font-black text-slate-100 uppercase">POLICE CONTROL ROOM</h2>
+                        <p class="text-xs text-slate-400">AI Smart Accident Monitoring & Response System</p>
                     </div>
                 </div>
 
                 <div class="flex items-center space-x-3 bg-slate-900/80 px-4 py-2 rounded-xl border border-slate-800 text-xs">
-                    <span class="text-slate-400">Active Hospital Desk:</span>
+                    <span class="text-slate-400">Verification Status:</span>
                     <span class="font-bold text-emerald-400 flex items-center gap-1.5"><span class="w-2 h-2 rounded-full bg-emerald-400"></span> ONLINE</span>
                 </div>
             </div>
 
-            <!-- Hospital Emergency Route Map Card -->
-            <div id="hospital-map-container" class="bg-[#111827] border border-slate-800 rounded-2xl overflow-hidden shadow-2xl space-y-0 hidden">
-                <div class="bg-slate-900/90 px-4 py-3 border-b border-slate-800/80 flex items-center justify-between">
-                    <div class="flex items-center space-x-2">
-                        <i data-lucide="map-pin" class="w-4 h-4 text-rose-500"></i>
-                        <h3 class="text-xs font-bold uppercase tracking-wider text-slate-200">EMERGENCY RESPONSE ROAD ROUTE MAP</h3>
-                        <span class="text-[11px] text-rose-400 bg-rose-950/60 px-2 py-0.5 rounded-full font-mono border border-rose-900/50">OSRM Road Routing Active</span>
-                    </div>
-                    <div id="hospital-map-telemetry" class="text-xs font-mono text-slate-300 flex items-center gap-3">
-                        <span id="hospital-route-distance" class="text-slate-300 font-bold">Road Distance: -- km</span>
-                        <span id="hospital-route-eta" class="text-rose-400 font-bold">Est. Travel Time: -- min</span>
-                    </div>
-                </div>
-                <div id="hospital-emergency-map" class="w-full h-[380px] bg-[#090D16] z-10"></div>
-            </div>
+            <!-- Police Incident Verification Layout -->
+            <div class="grid grid-cols-1 lg:grid-cols-12 gap-5 flex-1">
 
-            <!-- Emergency Alert List Feed -->
-            <div class="flex-1 flex flex-col space-y-4">
-                <div class="flex items-center justify-between">
-                    <h3 class="text-sm font-bold uppercase tracking-wider text-slate-300 flex items-center gap-2">
-                        <i data-lucide="siren" class="w-4 h-4 text-rose-500"></i>
-                        INCOMING HIGHWAY ACCIDENT ALERTS
-                    </h3>
-                    <span id="hospital-alert-feed-count" class="text-xs text-slate-400 bg-slate-900 px-3 py-1 rounded-lg border border-slate-800 font-mono">0 Alerts Received</span>
-                </div>
-
-                <!-- Feed Container -->
-                <div id="hospital-alerts-feed" class="space-y-4 flex-1">
-                    <!-- Empty State Placeholder -->
-                    <div id="hospital-empty-state" class="bg-[#111827] border border-slate-800 rounded-2xl p-12 text-center flex flex-col items-center justify-center space-y-3">
-                        <div class="w-14 h-14 rounded-full bg-slate-900 border border-slate-800 flex items-center justify-center text-slate-600">
-                            <i data-lucide="bell-off" class="w-7 h-7"></i>
+                <!-- LEFT: Incoming Incident Alerts List (4 Cols) -->
+                <div class="lg:col-span-4 flex flex-col space-y-4">
+                    <div class="bg-[#111827] border border-slate-800 rounded-2xl p-4 shadow-xl space-y-3 flex-1">
+                        <div class="text-xs font-bold text-slate-400 uppercase tracking-wider flex items-center justify-between border-b border-slate-800 pb-2">
+                            <span class="flex items-center gap-2"><i data-lucide="bell" class="w-4 h-4 text-amber-400"></i> INCOMING INCIDENTS</span>
+                            <span id="police-alert-feed-count" class="text-[11px] font-mono text-slate-400">0 Pending</span>
                         </div>
-                        <h4 class="text-base font-bold text-slate-300">NO ACCIDENT ALERTS RECEIVED YET</h4>
-                        <p class="text-xs text-slate-500 max-w-md">When an accident is detected and confirmed on the Highway Authority Dashboard, an emergency dispatch alert will appear here instantly.</p>
+                        <div id="police-alerts-list" class="space-y-2 flex-1 overflow-y-auto max-h-[600px]">
+                            <div class="text-xs text-slate-500 p-3 bg-slate-900/40 rounded-xl text-center border border-slate-800">
+                                NO PENDING INCIDENTS
+                            </div>
+                        </div>
                     </div>
                 </div>
+
+                <!-- RIGHT: Incident Verification Panel (8 Cols) -->
+                <div class="lg:col-span-8 flex flex-col space-y-4">
+                    <!-- Selected Incident Details Card -->
+                    <div id="police-incident-detail-card" class="bg-[#111827] border border-slate-800 rounded-2xl p-5 shadow-xl space-y-4 hidden">
+                        <div class="flex items-center justify-between border-b border-slate-800 pb-3">
+                            <div class="flex items-center space-x-3">
+                                <div class="w-10 h-10 rounded-xl bg-amber-600/20 border border-amber-500/40 flex items-center justify-center text-amber-500">
+                                    <i data-lucide="alert-triangle" class="w-6 h-6"></i>
+                                </div>
+                                <div>
+                                    <h4 id="police-incident-id" class="text-lg font-black tracking-tight text-amber-400">INCIDENT #ACC-001</h4>
+                                    <p id="police-incident-status" class="text-xs text-slate-300">Status: Pending Verification</p>
+                                </div>
+                            </div>
+                            <span id="police-incident-severity" class="px-3 py-1 rounded-full text-xs font-black uppercase border bg-rose-500/20 text-rose-400 border-rose-500/40">
+                                SEVERITY: HIGH
+                            </span>
+                        </div>
+
+                        <!-- Incident Information Grid -->
+                        <div class="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs bg-slate-900/90 p-3 rounded-xl border border-slate-800">
+                            <div><span class="text-slate-500 block">Camera ID</span> <span id="police-incident-camera" class="font-bold text-slate-200 text-sm">C03</span></div>
+                            <div><span class="text-slate-500 block">Highway Location</span> <span id="police-incident-location" class="font-medium text-slate-300 truncate">NH-44 KM 230</span></div>
+                            <div><span class="text-slate-500 block">Accident Type</span> <span id="police-incident-type" class="font-mono text-rose-400 font-bold">car_bike_accident</span></div>
+                            <div><span class="text-slate-500 block">Detection Confidence</span> <span id="police-incident-confidence" class="font-bold text-emerald-400">85.2%</span></div>
+                            <div class="col-span-2 md:col-span-4 border-t border-slate-800/80 pt-2"><span class="text-slate-500">Detection Time:</span> <span id="police-incident-time" class="font-medium text-slate-200">10:45 AM</span></div>
+                        </div>
+
+                        <!-- Video and Map Side by Side -->
+                        <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                            <!-- Video Preview -->
+                            <div class="space-y-1.5">
+                                <span id="police-incident-video-label" class="text-xs font-semibold text-slate-300 flex items-center gap-1.5">
+                                    <i data-lucide="video" class="w-3.5 h-3.5 text-blue-400"></i> ANNOTATED ACCIDENT FOOTAGE (CEATC)
+                                </span>
+                                <div class="relative rounded-xl overflow-hidden border border-slate-800 bg-black aspect-video flex items-center justify-center">
+                                    <video id="police-incident-video" controls muted playsinline class="w-full h-full object-contain"></video>
+                                    <div id="police-incident-video-unavailable" class="hidden absolute inset-0 bg-black/85 flex items-center justify-center p-4 text-center">
+                                        <span class="text-xs font-semibold text-amber-300">ANNOTATED VIDEO UNAVAILABLE — no annotated CEATC evidence file is associated with this incident.</span>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <!-- Location Map -->
+                            <div class="space-y-1.5">
+                                <span class="text-xs font-semibold text-slate-300 flex items-center gap-1.5">
+                                    <i data-lucide="map-pin" class="w-3.5 h-3.5 text-amber-400"></i> ACCIDENT LOCATION
+                                </span>
+                                <div id="police-incident-map" class="rounded-xl overflow-hidden border border-slate-800 bg-[#090D16] aspect-video"></div>
+                            </div>
+                        </div>
+
+                        <!-- Verification Actions -->
+                        <div class="flex items-center justify-between pt-2 border-t border-slate-800" id="police-verification-actions">
+                            <div class="text-xs text-slate-400">
+                                <span>Review the incident evidence above before confirming.</span>
+                            </div>
+                            <div class="flex items-center space-x-3">
+                                <button id="btn-police-watch-video" class="hidden px-5 py-2.5 rounded-xl text-xs font-bold transition-all flex items-center gap-2 bg-blue-700 hover:bg-blue-600 text-white border border-blue-500 shadow-lg shadow-blue-700/30">
+                                    <i data-lucide="play-circle" class="w-4 h-4"></i> WATCH ANNOTATED VIDEO
+                                </button>
+                                <button id="btn-police-watch-original" class="hidden px-5 py-2.5 rounded-xl text-xs font-bold transition-all flex items-center gap-2 bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700">
+                                    <i data-lucide="film" class="w-4 h-4"></i> WATCH ORIGINAL VIDEO
+                                </button>
+                                <button id="btn-police-view-xai" class="hidden px-5 py-2.5 rounded-xl text-xs font-bold transition-all flex items-center gap-2 bg-slate-700 hover:bg-slate-600 text-slate-100 border border-slate-500 shadow-lg shadow-slate-700/30">
+                                    <i data-lucide="file-search" class="w-4 h-4"></i> VIEW XAI REPORT
+                                </button>
+                                <button id="btn-police-generate-report" class="hidden px-5 py-2.5 rounded-xl text-xs font-bold transition-all flex items-center gap-2 bg-amber-600 hover:bg-amber-500 text-white border border-amber-500 shadow-lg shadow-amber-600/30">
+                                    <i data-lucide="file-text" class="w-4 h-4"></i> GENERATE REPORT
+                                </button>
+                                <button id="btn-police-reject" onclick="policeRejectIncident()" class="px-5 py-2.5 rounded-xl text-xs font-bold transition-all flex items-center gap-2 bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700">
+                                    <i data-lucide="x-circle" class="w-4 h-4"></i> REJECT / FALSE DETECTION
+                                </button>
+                                <button id="btn-police-confirm" onclick="policeConfirmIncident()" class="px-5 py-2.5 rounded-xl text-xs font-bold transition-all flex items-center gap-2 bg-emerald-600 hover:bg-emerald-500 text-white shadow-lg shadow-emerald-600/30 border border-emerald-500">
+                                    <i data-lucide="check-circle-2" class="w-4 h-4"></i> CONFIRM ACCIDENT
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Empty State -->
+                    <div id="police-empty-state" class="bg-[#111827] border border-slate-800 rounded-2xl p-12 text-center flex flex-col items-center justify-center space-y-3">
+                        <div class="w-14 h-14 rounded-full bg-slate-900 border border-slate-800 flex items-center justify-center text-slate-600">
+                            <i data-lucide="shield-alert" class="w-7 h-7"></i>
+                        </div>
+                        <h4 class="text-base font-bold text-slate-300">NO INCIDENT SELECTED</h4>
+                        <p class="text-xs text-slate-500 max-w-md">Select an incident from the incoming list to review accident footage and location details.</p>
+                    </div>
+                </div>
+
             </div>
 
         </div>
@@ -371,7 +444,7 @@
     </footer>
 
     <!-- JS Application Script -->
-    <script src="/static/js/app.js"></script>
+    <script src="/static/js/app.js?v=2026"></script>
     <script>
         lucide.createIcons();
     </script>

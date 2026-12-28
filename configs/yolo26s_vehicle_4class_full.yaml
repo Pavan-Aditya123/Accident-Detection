@@ -1,0 +1,15 @@
+# YOLO26s full-training dataset configuration (4-class variant)
+#
+# Points at the validated full_yolo_dataset for full YOLO26s training.
+# The dataset's own data.yaml declares five classes (including Van) and is
+# deliberately left untouched; the independently verified audit records zero
+# Van objects across train and val, so IDs 0-3 cover every label line.
+# Class ids match the existing labels; no dataset file was modified.
+path: D:\Projects\Accident detection\AI-Smart-Accident-Detection-System\full_yolo_dataset
+train: images/train
+val: images/val
+names:
+  0: Car
+  1: Truck
+  2: Bus
+  3: Motorcycle
