@@ -6,6 +6,7 @@ dynamic OpenStreetMap hospital lookup for emergency response metadata, and two-w
 
 import sys
 import os
+import re
 import shutil
 from pathlib import Path
 from typing import Optional, List
@@ -225,14 +226,31 @@ async def analyze_cctv(
         )
 
         # Never emit confirmed incidents when analysis failed.
+        # Place multi-vehicle incidents before single-vehicle incidents while
+        # preserving each category's ranked order so incident_ids[0] aligns
+        # with the primary multi-vehicle incident when both exist.
         confirmed_incidents = (
             []
             if analysis_failed
             else (
-                ceatc_result.single_vehicle_incidents
-                + ceatc_result.multi_vehicle_incidents
+                ceatc_result.multi_vehicle_incidents
+                + ceatc_result.single_vehicle_incidents
             )
         )
+        has_multi_confirmed = any(
+            i.accident_type == "MULTI_VEHICLE" for i in confirmed_incidents
+        )
+        has_single_confirmed = any(
+            i.accident_type == "SINGLE_VEHICLE" for i in confirmed_incidents
+        )
+        if not confirmed_incidents:
+            overall_accident_type = "none"
+        elif has_multi_confirmed:
+            overall_accident_type = "multi_vehicle"
+        elif has_single_confirmed:
+            overall_accident_type = "single_vehicle"
+        else:
+            overall_accident_type = "none"
         severity_values = [
             i.severity_level.value
             for i in confirmed_incidents
@@ -273,7 +291,7 @@ async def analyze_cctv(
             "original_video": original_video_url,
             "annotated_video": annotated_video_url,  # Annotated ByteTrack evidence video
             "average_confidence": average_confidence,
-            "accident_type": "multi_vehicle" if len(ceatc_result.multi_vehicle_incidents) > 0 else "single_vehicle",
+            "accident_type": overall_accident_type,
             "severity": overall_severity,
             "use_ceatc": True,
             "ceatc_result": {
@@ -683,53 +701,114 @@ def download_xai_report_pdf(alert_id: str, incident_id: Optional[str] = None):
             detail=f"Report data for incident '{incident_id}' is unavailable."
         )
 
-    # Validate that track_ids in report data match the incident_id
-    # For multi-vehicle incidents, incident_id format is: CAMERA_MV_TRACKA_TRACKB
-    # For single-vehicle incidents, incident_id format is: CAMERA_SV_TRACK
-    if incident_data.accident_type == "MULTI_VEHICLE":
-        parts = incident_id.split("_")
-        if len(parts) >= 4 and parts[1] == "MV":
-            try:
-                expected_track_a = int(parts[2])
-                expected_track_b = int(parts[3])
-                actual_track_ids = incident_data.track_ids if incident_data.track_ids else []
-                if len(actual_track_ids) >= 2:
-                    actual_a, actual_b = actual_track_ids[0], actual_track_ids[1]
-                    # Check if the track IDs match (order may vary)
-                    if not ({actual_a, actual_b} == {expected_track_a, expected_track_b}):
-                        raise HTTPException(
-                            status_code=500,
-                            detail=f"Track ID mismatch for incident '{incident_id}': "
-                            f"incident_id implies tracks {expected_track_a} and {expected_track_b}, "
-                            f"but report data contains tracks {actual_a} and {actual_b}. "
-                            f"This indicates a data consistency error in the incident-to-report mapping."
-                        )
-            except (ValueError, IndexError) as e:
-                # If parsing fails, log but don't block PDF generation
-                pass
-    elif incident_data.accident_type == "SINGLE_VEHICLE":
-        parts = incident_id.split("_")
-        if len(parts) >= 3 and parts[1] == "SV":
-            try:
-                expected_track = int(parts[2])
-                actual_track_ids = incident_data.track_ids if incident_data.track_ids else []
-                if actual_track_ids and actual_track_ids[0] != expected_track:
-                    raise HTTPException(
-                        status_code=500,
-                        detail=f"Track ID mismatch for incident '{incident_id}': "
-                        f"incident_id implies track {expected_track}, "
-                        f"but report data contains track {actual_track_ids[0]}. "
-                        f"This indicates a data consistency error in the incident-to-report mapping."
-                    )
-            except (ValueError, IndexError) as e:
-                # If parsing fails, log but don't block PDF generation
-                pass
+    # Validate stored report identity, accident type, and track-ID consistency
+    # without relying on fragile left-indexed underscore splitting.
+    stored_incident_id = getattr(incident_data, "incident_id", None)
+    if stored_incident_id != incident_id:
+        raise HTTPException(
+            status_code=500,
+            detail=(
+                f"Incident ID mismatch: requested '{incident_id}', "
+                f"but stored report carries '{stored_incident_id}'."
+            ),
+        )
 
-    # Stable, incident-specific filename. Repeated requests reuse the same file
-    # rather than creating timestamped or numbered duplicates.
+    actual_track_ids = incident_data.track_ids if isinstance(incident_data.track_ids, list) else []
+    if any(not isinstance(tid, int) or isinstance(tid, bool) for tid in actual_track_ids):
+        raise HTTPException(
+            status_code=500,
+            detail=f"Invalid non-integer track IDs in report '{incident_id}': {actual_track_ids!r}.",
+        )
+
+    if incident_data.accident_type == "MULTI_VEHICLE":
+        if len(actual_track_ids) != 2:
+            raise HTTPException(
+                status_code=500,
+                detail=(
+                    f"MULTI_VEHICLE report '{incident_id}' must contain exactly 2 "
+                    f"track IDs, found {len(actual_track_ids)}: {actual_track_ids!r}."
+                ),
+            )
+    elif incident_data.accident_type == "SINGLE_VEHICLE":
+        if len(actual_track_ids) != 1:
+            raise HTTPException(
+                status_code=500,
+                detail=(
+                    f"SINGLE_VEHICLE report '{incident_id}' must contain exactly 1 "
+                    f"track ID, found {len(actual_track_ids)}: {actual_track_ids!r}."
+                ),
+            )
+    else:
+        raise HTTPException(
+            status_code=500,
+            detail=(
+                f"Unsupported accident_type '{incident_data.accident_type}' "
+                f"in report '{incident_id}'."
+            ),
+        )
+
+    # When the incident ID encodes an MV/SV track suffix (supporting camera IDs
+    # that contain underscores and optional 8-hex run_id suffixes), verify it
+    # matches the stored accident type and track IDs strictly.
+    if "_MV_" in incident_id or "_SV_" in incident_id:
+        id_match = re.search(
+            r"_(?:(MV)_(\d+)_(\d+)|(SV)_(\d+))(?:_[0-9a-fA-F]{8})?$",
+            incident_id,
+        )
+        if not id_match:
+            raise HTTPException(
+                status_code=500,
+                detail=(
+                    f"Could not parse track-ID suffix from incident '{incident_id}' "
+                    f"for consistency validation."
+                ),
+            )
+        if id_match.group(1) == "MV":
+            if incident_data.accident_type != "MULTI_VEHICLE":
+                raise HTTPException(
+                    status_code=500,
+                    detail=(
+                        f"Accident type mismatch for incident '{incident_id}': "
+                        f"ID indicates MULTI_VEHICLE, report has '{incident_data.accident_type}'."
+                    ),
+                )
+            expected_ids = {int(id_match.group(2)), int(id_match.group(3))}
+            if set(actual_track_ids) != expected_ids:
+                raise HTTPException(
+                    status_code=500,
+                    detail=(
+                        f"Track ID mismatch for incident '{incident_id}': "
+                        f"ID implies tracks {sorted(expected_ids)}, "
+                        f"but report data contains tracks {actual_track_ids}."
+                    ),
+                )
+        else:
+            if incident_data.accident_type != "SINGLE_VEHICLE":
+                raise HTTPException(
+                    status_code=500,
+                    detail=(
+                        f"Accident type mismatch for incident '{incident_id}': "
+                        f"ID indicates SINGLE_VEHICLE, report has '{incident_data.accident_type}'."
+                    ),
+                )
+            expected_id = int(id_match.group(5))
+            if actual_track_ids[0] != expected_id:
+                raise HTTPException(
+                    status_code=500,
+                    detail=(
+                        f"Track ID mismatch for incident '{incident_id}': "
+                        f"ID implies track {expected_id}, "
+                        f"but report data contains track {actual_track_ids[0]}."
+                    ),
+                )
+
+    from ceatc.report_pdf import sanitize_filename_component
+
+    # Stable, incident-specific filename matching write_incident_report_pdf().
+    # Repeated requests reuse the same file rather than creating duplicates.
     reports_dir = ROOT_DIR / "ceatc_runs" / "reports"
     reports_dir.mkdir(parents=True, exist_ok=True)
-    pdf_filename = f"Police_Investigation_Form_{incident_id}.pdf"
+    pdf_filename = f"Police_Investigation_Form_{sanitize_filename_component(incident_id)}.pdf"
     pdf_path = reports_dir / pdf_filename
 
     # Reuse an already generated, non-empty report. No automatic regeneration

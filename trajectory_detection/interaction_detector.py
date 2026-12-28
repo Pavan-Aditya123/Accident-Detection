@@ -22,6 +22,7 @@ from trajectory_detection.config import (
 )
 from trajectory_detection.preprocessing import (
     NormalizedTrack,
+    angular_diff_deg,
     assess_local_reliability,
     bbox_iou,
     centre_distance_px,
@@ -115,6 +116,17 @@ class PairInteractionEvent:
     best_post_abnormal_ratio: Optional[float]
     best_post_abnormal_duration_s: Optional[float]
 
+    # Optional positive acceleration peaks (supports rear-ended / pushed vehicles)
+    max_accel_norm_a: Optional[float] = None
+    max_accel_norm_b: Optional[float] = None
+
+    # Local impact-window spatial stats ([anchor - W_hit, anchor + W_hit])
+    impact_min_d_norm: Optional[float] = None
+    impact_max_iou: Optional[float] = None
+    impact_frames_with_overlap: int = 0
+    impact_common_frames: int = 0
+    anchor_selection_score: Optional[float] = None
+
 
 def find_suspicious_pairs(
     tracks: Dict[int, NormalizedTrack],
@@ -207,6 +219,7 @@ def _track_window_metrics(
         if hit_start <= s.frame <= hit_end and s.accel_norm is not None
     ]
     max_decel_norm = max(0.0, -min(hit_accels_norm)) if hit_accels_norm else None
+    max_accel_norm = max(0.0, max(hit_accels_norm)) if hit_accels_norm else None
 
     hit_accels_px = [
         s.acceleration_px_per_s2
@@ -241,12 +254,124 @@ def _track_window_metrics(
         "speed_drop": speed_drop,
         "post_ratio": post_ratio,
         "max_decel_norm": max_decel_norm,
+        "max_accel_norm": max_accel_norm,
         "max_decel_px": max_decel_px,
         "max_head": max_head,
         "abn_frames": abn_frames,
         "abn_ratio": abn_ratio,
         "abn_dur_s": abn_dur_s,
     }
+
+
+def _track_disruption_by_frame(
+    track: NormalizedTrack,
+    window_cfg: WindowConfig,
+    pair_cfg: PairDetectionConfig,
+) -> Dict[int, float]:
+    """Per-frame instantaneous kinematic disruption in [0, 1] for anchor scoring.
+
+    Combines normalized deceleration, positive acceleration (e.g. a vehicle
+    jolted/pushed in a rear-end collision), and moving heading deflection (e.g.
+    sideswipe or angled impact) using the track's true observation sequence.
+    """
+    scores: Dict[int, float] = {}
+    steps = track.steps
+    for i, step in enumerate(steps):
+        decel_s = (
+            clamp01((-step.accel_norm) / pair_cfg.decel_full_scale_norm)
+            if step.accel_norm is not None and step.accel_norm < 0.0
+            else 0.0
+        )
+        accel_s = (
+            clamp01(step.accel_norm / pair_cfg.decel_full_scale_norm)
+            if step.accel_norm is not None and step.accel_norm > 0.0
+            else 0.0
+        )
+        head_s = 0.0
+        if (
+            i > 0
+            and step.direction_deg is not None
+            and steps[i - 1].direction_deg is not None
+            and step.frame - steps[i - 1].frame <= window_cfg.max_gap_frames
+            and step.speed_norm_smooth is not None
+            and step.speed_norm_smooth >= pair_cfg.min_moving_speed_norm
+        ):
+            delta = abs(angular_diff_deg(steps[i - 1].direction_deg, step.direction_deg))  # type: ignore[arg-type]
+            head_s = clamp01(delta / pair_cfg.heading_full_scale_deg)
+        scores[step.frame] = max(decel_s, accel_s, head_s)
+    return scores
+
+
+def _select_pair_anchor(
+    common: List[int],
+    raw_dists: List[float],
+    smooth_norm_dists: List[Optional[float]],
+    ious: List[float],
+    disrupt_a: Dict[int, float],
+    disrupt_b: Dict[int, float],
+    fps: float,
+    window_cfg: WindowConfig,
+    pair_cfg: PairDetectionConfig,
+) -> Tuple[int, float]:
+    """Select anchor index ``t0`` combining proximity and local kinematic disruption."""
+    hit_half = max(1, round(window_cfg.impact_half_window_s * fps))
+    spatial_scores: List[float] = []
+    for d_norm, iou in zip(smooth_norm_dists, ious):
+        prox_s = (
+            clamp01(1.0 - d_norm / pair_cfg.max_pair_d_norm)
+            if d_norm is not None
+            else 0.0
+        )
+        iou_s = clamp01(iou / pair_cfg.iou_support_scale)
+        spatial_scores.append(max(prox_s, iou_s))
+
+    # Prefer frames where the pair is actually near each other or overlapping.
+    candidate_indices = [
+        i for i, sp in enumerate(spatial_scores) if sp > 0.0
+    ]
+    if not candidate_indices:
+        valid_d = [i for i, val in enumerate(smooth_norm_dists) if val is not None]
+        if valid_d:
+            best_i = min(valid_d, key=lambda i: smooth_norm_dists[i])  # type: ignore[arg-type, return-value]
+        else:
+            best_i = min(range(len(common)), key=lambda i: raw_dists[i])
+        return best_i, 0.0
+
+    best_idx = candidate_indices[0]
+    best_tuple: Optional[Tuple[float, float, float]] = None
+
+    for i in candidate_indices:
+        f_i = common[i]
+        kin_a = 0.0
+        kin_b = 0.0
+        for j in range(len(common)):
+            f_j = common[j]
+            if abs(f_j - f_i) <= hit_half:
+                da = disrupt_a.get(f_j, 0.0)
+                db = disrupt_b.get(f_j, 0.0)
+                if da > kin_a:
+                    kin_a = da
+                if db > kin_b:
+                    kin_b = db
+
+        combined_kin = 0.5 * (kin_a + kin_b)
+        mutual_kin = min(kin_a, kin_b)
+        score = (
+            0.45 * spatial_scores[i]
+            + 0.35 * combined_kin
+            + 0.20 * mutual_kin
+        )
+        d_val = (
+            smooth_norm_dists[i]
+            if smooth_norm_dists[i] is not None
+            else raw_dists[i]
+        )
+        key = (score, -d_val, -float(f_i))
+        if best_tuple is None or key > best_tuple:
+            best_tuple = key
+            best_idx = i
+
+    return best_idx, (best_tuple[0] if best_tuple is not None else 0.0)
 
 
 def extract_pair_interaction(
@@ -290,24 +415,57 @@ def extract_pair_interaction(
         max_gap_frames=window_cfg.max_gap_frames,
     )
 
-    # Automatic anchor frame t0: minimum smoothed normalized centre distance.
-    valid_d_indices = [
-        i for i, val in enumerate(smooth_norm_dists) if val is not None
-    ]
-    if valid_d_indices:
-        min_idx = min(valid_d_indices, key=lambda i: smooth_norm_dists[i])  # type: ignore[arg-type, return-value]
-        anchor_frame = common[min_idx]
-        min_d_norm: Optional[float] = smooth_norm_dists[min_idx]
-    else:
-        min_idx = min(range(len(common)), key=lambda i: raw_dists[i])
-        anchor_frame = common[min_idx]
-        min_d_norm = None
-
-    min_dist_px = raw_dists[min_idx]
+    # Anchor frame t0: combine local spatial proximity/overlap with local
+    # kinematic disruption so bystanders cannot hijack another frame's crash.
+    disrupt_a = _track_disruption_by_frame(track_a, window_cfg, pair_cfg)
+    disrupt_b = _track_disruption_by_frame(track_b, window_cfg, pair_cfg)
+    anchor_idx, anchor_score = _select_pair_anchor(
+        common, raw_dists, smooth_norm_dists, ious,
+        disrupt_a, disrupt_b, fps, window_cfg, pair_cfg,
+    )
+    anchor_frame = common[anchor_idx]
 
     pre_start, pre_end, hit_start, hit_end, post_start, post_end = window_frames(
         anchor_frame, fps, window_cfg
     )
+
+    # Local analysis-window minimum distance (never pulled from an unrelated
+    # part of the video outside [pre_start, post_end]).
+    win_common_idx = [
+        i for i, f in enumerate(common) if pre_start <= f <= post_end
+    ]
+    if not win_common_idx:
+        win_common_idx = [anchor_idx]
+
+    win_valid_d_indices = [
+        i for i in win_common_idx if smooth_norm_dists[i] is not None
+    ]
+    if win_valid_d_indices:
+        min_idx = min(win_valid_d_indices, key=lambda i: smooth_norm_dists[i])  # type: ignore[arg-type, return-value]
+        min_d_norm: Optional[float] = smooth_norm_dists[min_idx]
+    else:
+        min_idx = min(win_common_idx, key=lambda i: raw_dists[i])
+        min_d_norm = None
+    min_dist_px = raw_dists[min_idx]
+    frame_of_min_distance = common[min_idx]
+
+    # Strict impact-window spatial stats ([hit_start, hit_end]) used for
+    # pair-local verification and competing-pair ranking.
+    impact_common_idx = [
+        i for i, f in enumerate(common) if hit_start <= f <= hit_end
+    ]
+    impact_valid_d = [
+        smooth_norm_dists[i]
+        for i in impact_common_idx
+        if smooth_norm_dists[i] is not None
+    ]
+    impact_min_d_norm: Optional[float] = (
+        min(impact_valid_d) if impact_valid_d else None  # type: ignore[arg-type]
+    )
+    impact_ious = [ious[i] for i in impact_common_idx]
+    impact_max_iou: Optional[float] = max(impact_ious) if impact_ious else None
+    impact_frames_with_overlap = sum(1 for val in impact_ious if val > 0.0)
+    impact_common_frames = len(impact_common_idx)
 
     # Closing rate over the pre-event common frames ending at anchor_frame.
     pre_common_idx = [
@@ -334,13 +492,8 @@ def extract_pair_interaction(
             approach_speed_px = (dist_start_px - dist_end_px) / total_elapsed
 
     # Supporting IoU summary across analysis window.
-    win_common_idx = [
-        i for i, f in enumerate(common) if pre_start <= f <= post_end
-    ]
-    win_ious = [ious[i] for i in win_common_idx] if win_common_idx else ious
-    win_frames_list = (
-        [common[i] for i in win_common_idx] if win_common_idx else common
-    )
+    win_ious = [ious[i] for i in win_common_idx]
+    win_frames_list = [common[i] for i in win_common_idx]
     max_iou = max(win_ious) if win_ious else None
     mean_iou = (sum(win_ious) / len(win_ious)) if win_ious else None
     overlap_frames = [
@@ -425,7 +578,7 @@ def extract_pair_interaction(
         distance_at_end_px=dist_end_px,
         min_d_norm=min_d_norm,
         min_centre_distance_px=min_dist_px,
-        frame_of_min_distance=anchor_frame,
+        frame_of_min_distance=frame_of_min_distance,
         max_iou=max_iou,
         mean_iou=mean_iou,
         frames_with_overlap=frames_with_overlap,
@@ -459,4 +612,11 @@ def extract_pair_interaction(
         best_post_abnormal_frames=best_frames,
         best_post_abnormal_ratio=best_ratio,
         best_post_abnormal_duration_s=best_dur,
+        max_accel_norm_a=m_a["max_accel_norm"],  # type: ignore[arg-type]
+        max_accel_norm_b=m_b["max_accel_norm"],  # type: ignore[arg-type]
+        impact_min_d_norm=impact_min_d_norm,
+        impact_max_iou=impact_max_iou,
+        impact_frames_with_overlap=impact_frames_with_overlap,
+        impact_common_frames=impact_common_frames,
+        anchor_selection_score=anchor_score,
     )

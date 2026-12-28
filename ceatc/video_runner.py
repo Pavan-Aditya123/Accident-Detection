@@ -219,14 +219,12 @@ class VideoRunner:
                         verbose=False
                     )
 
-                    # Render the tracker-annotated frame immediately. result.plot()
-                    # returns a new image containing YOLO bounding boxes, class
-                    # labels and confidence scores; rendering it before CSV
-                    # extraction guarantees the plotted image is the one written.
+                    # Render bounding boxes and a single non-clipping label ONLY
+                    # for eligible tracked boxes written to the CSV. Avoiding
+                    # result.plot() prevents duplicate/overlapping IDs and ensures
+                    # excluded boxes never appear with stale or untracked labels.
                     if results and len(results) > 0:
                         result = results[0]
-                        if result.boxes is not None and len(result.boxes) > 0:
-                            annotated_frame = result.plot()
                         if result.boxes is not None:
                             for box in result.boxes:
                                 # Get track ID
@@ -268,26 +266,82 @@ class VideoRunner:
                                 if x2 <= x1 or y2 <= y1:
                                     continue  # Skip degenerate bounding box
 
-                                # Write to CSV
+                                # Write to CSV (original ByteTrack track_id preserved verbatim)
                                 writer_csv.writerow([frame_num, track_id, class_name, confidence, x1, y1, x2, y2])
 
-                                # Collect ID overlay positions; the annotated
-                                # frame itself is rendered via result.plot()
-                                # after the CSV rows for this frame are written.
+                                # Collect exact CSV-eligible detection for single-label rendering
                                 frame_tracked_boxes.append(
-                                    (x1, y1, track_id))
+                                    (x1, y1, x2, y2, track_id, class_name, confidence)
+                                )
 
-                    # Overlay persistent ByteTrack IDs on the already annotated
-                    # frame, then write that exact frame to the output MP4.
+                    # Draw boxes and exactly one boundary-clamped label per
+                    # CSV-eligible tracked vehicle, then write the frame.
                     if writer is not None:
-                        if annotated_frame is not frame:
-                            for bx1, by1, track_id in frame_tracked_boxes:
+                        if frame_tracked_boxes:
+                            annotated_frame = frame.copy()
+                            img_h, img_w = annotated_frame.shape[:2]
+                            font = cv2.FONT_HERSHEY_SIMPLEX
+                            font_scale = 0.5
+                            font_thickness = 1
+                            pad_x = 3
+                            pad_y = 3
+
+                            for bx1, by1, bx2, by2, track_id, class_name, confidence in frame_tracked_boxes:
+                                rx1 = max(0, min(img_w - 1, int(round(bx1))))
+                                ry1 = max(0, min(img_h - 1, int(round(by1))))
+                                rx2 = max(0, min(img_w - 1, int(round(bx2))))
+                                ry2 = max(0, min(img_h - 1, int(round(by2))))
+
+                                cv2.rectangle(
+                                    annotated_frame,
+                                    (rx1, ry1),
+                                    (rx2, ry2),
+                                    (0, 255, 0),
+                                    2,
+                                )
+
+                                label = f"ID:{track_id} {class_name} {confidence:.2f}"
+                                (text_w, text_h), baseline = cv2.getTextSize(
+                                    label, font, font_scale, font_thickness
+                                )
+                                box_w = text_w + 2 * pad_x
+                                box_h = text_h + baseline + 2 * pad_y
+
+                                # Horizontal clamp strictly within frame width
+                                bg_x1 = max(0, min(max(0, img_w - box_w), rx1))
+                                bg_x2 = min(img_w - 1, bg_x1 + box_w)
+
+                                # Prefer placing above the bbox; if too close to
+                                # the top edge, place inside below the top edge.
+                                bg_y2 = ry1
+                                bg_y1 = bg_y2 - box_h
+                                if bg_y1 < 0:
+                                    bg_y1 = max(0, min(max(0, img_h - box_h), ry1))
+                                    bg_y2 = min(img_h - 1, bg_y1 + box_h)
+
+                                text_x = bg_x1 + pad_x
+                                text_y = min(
+                                    img_h - baseline - 1,
+                                    max(text_h + 1, bg_y2 - baseline - pad_y),
+                                )
+
+                                cv2.rectangle(
+                                    annotated_frame,
+                                    (bg_x1, bg_y1),
+                                    (bg_x2, bg_y2),
+                                    (0, 255, 0),
+                                    -1,
+                                )
                                 cv2.putText(
                                     annotated_frame,
-                                    f"ID:{track_id}",
-                                    (int(round(bx1)) + 3, int(round(by1)) - 6),
-                                    cv2.FONT_HERSHEY_SIMPLEX, 0.5,
-                                    (0, 255, 0), 1, cv2.LINE_AA)
+                                    label,
+                                    (text_x, text_y),
+                                    font,
+                                    font_scale,
+                                    (0, 0, 0),
+                                    font_thickness,
+                                    cv2.LINE_AA,
+                                )
                         writer.write(annotated_frame)
 
                     frame_num += 1

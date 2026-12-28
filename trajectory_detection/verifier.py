@@ -67,6 +67,9 @@ class TrajectoryVerifier:
     _pair_confirmed_windows: Dict[int, List[Tuple[int, int]]] = field(
         default_factory=dict
     )
+    _ambiguous_pair_windows: Dict[int, List[Tuple[int, int, str]]] = field(
+        default_factory=dict
+    )
     _candidate_states: Dict[Tuple[int, ...], VerificationState] = field(
         default_factory=dict
     )
@@ -74,6 +77,7 @@ class TrajectoryVerifier:
     def reset(self) -> None:
         self._confirmed_events.clear()
         self._pair_confirmed_windows.clear()
+        self._ambiguous_pair_windows.clear()
         self._candidate_states.clear()
 
     def get_candidate_state(
@@ -82,12 +86,107 @@ class TrajectoryVerifier:
         key = tuple(sorted(track_ids))
         return self._candidate_states.get(key)
 
-    def is_suppressed_by_pair(self, track_id: int, anchor_frame: int) -> bool:
-        """True if track_id already belongs to a confirmed pair overlapping anchor."""
-        for start, end in self._pair_confirmed_windows.get(track_id, []):
-            if start <= anchor_frame <= end:
+    @staticmethod
+    def _windows_match(
+        anchor_frame: int,
+        win_start: int,
+        win_end: int,
+        start_frame: Optional[int],
+        end_frame: Optional[int],
+    ) -> bool:
+        """True if candidate anchor/window overlaps the stored pair window."""
+        if start_frame is not None and end_frame is not None:
+            return start_frame <= win_end and win_start <= end_frame
+        return win_start <= anchor_frame <= win_end
+
+    def is_suppressed_by_pair(
+        self,
+        track_id: int,
+        anchor_frame: int,
+        *,
+        start_frame: Optional[int] = None,
+        end_frame: Optional[int] = None,
+    ) -> bool:
+        """True if track_id belongs to a confirmed pair overlapping this event."""
+        for win_start, win_end in self._pair_confirmed_windows.get(track_id, []):
+            if self._windows_match(
+                anchor_frame, win_start, win_end, start_frame, end_frame
+            ):
                 return True
         return False
+
+    def get_ambiguous_pair_match(
+        self,
+        track_id: int,
+        anchor_frame: int,
+        *,
+        start_frame: Optional[int] = None,
+        end_frame: Optional[int] = None,
+    ) -> Optional[str]:
+        """Return reason if track_id has a close INSUFFICIENT_EVIDENCE pair overlapping."""
+        for win_start, win_end, reason in self._ambiguous_pair_windows.get(
+            track_id, []
+        ):
+            if self._windows_match(
+                anchor_frame, win_start, win_end, start_frame, end_frame
+            ):
+                return reason
+        return None
+
+    def _has_meaningful_pair_interaction(
+        self, event: PairInteractionEvent
+    ) -> bool:
+        """True if a pair showed close proximity or overlap in the event window."""
+        if event.impact_common_frames > 0:
+            if (
+                event.impact_frames_with_overlap >= 2
+                or (
+                    event.impact_max_iou is not None
+                    and event.impact_max_iou >= 0.5 * self.pair_cfg.iou_support_scale
+                )
+            ):
+                return True
+            if (
+                event.impact_min_d_norm is not None
+                and event.impact_min_d_norm <= self.pair_cfg.proximity_support_scale_d_norm
+            ):
+                return True
+            return False
+
+        # Fallback for callers without impact-window stats.
+        if (
+            event.frames_with_overlap >= 2
+            or (
+                event.max_iou is not None
+                and event.max_iou >= 0.5 * self.pair_cfg.iou_support_scale
+            )
+        ):
+            return True
+        return (
+            event.min_d_norm is not None
+            and event.min_d_norm <= self.pair_cfg.proximity_support_scale_d_norm
+        )
+
+    def record_ambiguous_pair(self, decision: CandidateDecision) -> None:
+        """Record a close INSUFFICIENT_EVIDENCE pair to prevent SV mislabeling."""
+        if (
+            decision.accident_type != "MULTI_VEHICLE"
+            or len(decision.track_ids) != 2
+            or decision.verification.outcome != VerificationOutcome.INSUFFICIENT_EVIDENCE
+        ):
+            return
+        event: PairInteractionEvent = decision.event  # type: ignore[assignment]
+        if not self._has_meaningful_pair_interaction(event):
+            return
+        tid_a, tid_b = decision.track_ids
+        note = (
+            f"Overlaps ambiguous two-vehicle interaction ({tid_a}, {tid_b}) "
+            f"around frame {decision.anchor_frame}: {decision.verification.reason}"
+        )
+        for tid in (tid_a, tid_b):
+            self._ambiguous_pair_windows.setdefault(tid, []).append(
+                (event.analysis_start_frame, event.analysis_end_frame, note)
+            )
 
     def _is_duplicate(
         self, track_key: Tuple[int, ...], anchor_frame: int, fps: float
@@ -128,6 +227,109 @@ class TrajectoryVerifier:
         score = sum(available[name] * weights[name] for name in available) / weight_sum
         return clamp01(score), available, len(available)
 
+    def record_confirmed_pair(self, decision: CandidateDecision) -> None:
+        """Commit a winning confirmed pair decision to dedup and SV-suppression state."""
+        if decision.accident_type != "MULTI_VEHICLE" or len(decision.track_ids) != 2:
+            return
+        key = tuple(sorted(decision.track_ids))
+        event: PairInteractionEvent = decision.event  # type: ignore[assignment]
+        self._record_confirmed(
+            key,
+            decision.anchor_frame,
+            event.analysis_start_frame,
+            event.analysis_end_frame,
+        )
+
+    def _pair_track_involvement(
+        self,
+        *,
+        pre_med: Optional[float],
+        post_med: Optional[float],
+        speed_drop: Optional[float],
+        max_decel_norm: Optional[float],
+        max_accel_norm: Optional[float],
+        max_heading_deg: Optional[float],
+        post_abnormal_ratio: Optional[float],
+    ) -> Tuple[float, bool]:
+        """Measure one track's local kinematic involvement without requiring symmetry.
+
+        Handles decelerating vehicles, rear-ended/pushed vehicles (positive
+        acceleration or stationary-to-moving jump), and sideswipes (heading
+        deflection) while rejecting uninvolved parked or cruising bystanders.
+        """
+        drop_s = clamp01(speed_drop) if speed_drop is not None else 0.0
+        decel_s = (
+            clamp01(max_decel_norm / self.pair_cfg.decel_full_scale_norm)
+            if max_decel_norm is not None
+            else 0.0
+        )
+        accel_s = (
+            clamp01(max_accel_norm / self.pair_cfg.decel_full_scale_norm)
+            if max_accel_norm is not None
+            else 0.0
+        )
+        head_s = (
+            clamp01(max_heading_deg / self.pair_cfg.heading_full_scale_deg)
+            if max_heading_deg is not None
+            else 0.0
+        )
+        persist_s = (
+            clamp01(post_abnormal_ratio) if post_abnormal_ratio is not None else 0.0
+        )
+
+        # Stopped/slow vehicle knocked into motion (e.g. rear-end impact).
+        pushed_from_rest = (
+            pre_med is not None
+            and post_med is not None
+            and pre_med < self.pair_cfg.min_moving_speed_norm
+            and post_med >= self.pair_cfg.min_moving_speed_norm
+        )
+        push_s = (
+            clamp01(
+                (post_med - pre_med)  # type: ignore[operator]
+                / max(self.pair_cfg.min_moving_speed_norm * 2.0, 1e-6)
+            )
+            if pushed_from_rest
+            else 0.0
+        )
+
+        impulse_s = max(decel_s, accel_s, head_s)
+        score = clamp01(
+            max(
+                0.40 * drop_s + 0.35 * impulse_s + 0.25 * persist_s,
+                0.55 * impulse_s + 0.45 * push_s,
+            )
+        )
+
+        has_response = (
+            (speed_drop is not None and speed_drop >= 0.20)
+            or (
+                max_decel_norm is not None
+                and max_decel_norm >= 0.50 * self.pair_cfg.min_impact_decel_norm
+            )
+            or (
+                max_accel_norm is not None
+                and max_accel_norm >= 0.75 * self.pair_cfg.min_impact_decel_norm
+            )
+            or (
+                max_heading_deg is not None
+                and max_heading_deg >= 0.75 * self.pair_cfg.min_heading_change_deg
+            )
+            or pushed_from_rest
+        )
+        return score, has_response
+
+    @staticmethod
+    def _pair_blend(
+        val_a: Optional[float], val_b: Optional[float]
+    ) -> Optional[float]:
+        """Blend pair feature so one vehicle alone cannot yield full score."""
+        if val_a is not None and val_b is not None:
+            return clamp01(0.65 * max(val_a, val_b) + 0.35 * min(val_a, val_b))
+        return clamp01(val_a) if val_a is not None else (
+            clamp01(val_b) if val_b is not None else None
+        )
+
     @staticmethod
     def _format_components(components: Dict[str, float]) -> str:
         return ", ".join(f"{k}={v:.2f}" for k, v in components.items())
@@ -137,7 +339,11 @@ class TrajectoryVerifier:
     # ------------------------------------------------------------------
 
     def verify_pair(
-        self, event: PairInteractionEvent, fps: float
+        self,
+        event: PairInteractionEvent,
+        fps: float,
+        *,
+        record_state: bool = True,
     ) -> CandidateDecision:
         key = tuple(sorted((event.track_id_a, event.track_id_b)))
         rel_scores = {
@@ -151,19 +357,20 @@ class TrajectoryVerifier:
             score: float = 0.0,
             components: Optional[Dict[str, float]] = None,
         ) -> CandidateDecision:
-            if outcome == VerificationOutcome.CONFIRMED:
-                self._record_confirmed(
-                    key,
-                    event.anchor_frame,
-                    event.analysis_start_frame,
-                    event.analysis_end_frame,
-                )
-            elif key not in self._confirmed_events:
-                self._candidate_states[key] = (
-                    VerificationState.CANDIDATE
-                    if outcome == VerificationOutcome.INSUFFICIENT_EVIDENCE
-                    else VerificationState.NORMAL
-                )
+            if record_state:
+                if outcome == VerificationOutcome.CONFIRMED:
+                    self._record_confirmed(
+                        key,
+                        event.anchor_frame,
+                        event.analysis_start_frame,
+                        event.analysis_end_frame,
+                    )
+                elif key not in self._confirmed_events:
+                    self._candidate_states[key] = (
+                        VerificationState.CANDIDATE
+                        if outcome == VerificationOutcome.INSUFFICIENT_EVIDENCE
+                        else VerificationState.NORMAL
+                    )
             return CandidateDecision(
                 accident_type="MULTI_VEHICLE",
                 track_ids=(event.track_id_a, event.track_id_b),
@@ -179,8 +386,8 @@ class TrajectoryVerifier:
                 event=event,
             )
 
-        # Duplicate check.
-        if self._is_duplicate(key, event.anchor_frame, fps):
+        # Duplicate check (applied immediately when recording inline).
+        if record_state and self._is_duplicate(key, event.anchor_frame, fps):
             return _decide(
                 VerificationOutcome.REJECTED,
                 "Duplicate pair event within cooldown window.",
@@ -222,6 +429,28 @@ class TrajectoryVerifier:
                 "Both vehicles were already slow/stationary prior to anchor frame.",
             )
 
+        # Local spatial interaction guard: proximity/overlap must occur within
+        # the impact window around anchor_frame (fallback to analysis window
+        # only when impact-window stats were not populated by caller).
+        if event.impact_common_frames > 0:
+            local_d_norm = event.impact_min_d_norm
+            local_max_iou = event.impact_max_iou
+        else:
+            local_d_norm = event.min_d_norm
+            local_max_iou = event.max_iou
+        has_local_overlap = local_max_iou is not None and local_max_iou > 0.0
+        has_local_proximity = (
+            local_d_norm is not None
+            and local_d_norm <= self.pair_cfg.max_pair_d_norm
+        )
+        if not has_local_overlap and not has_local_proximity:
+            return _decide(
+                VerificationOutcome.REJECTED,
+                f"No spatial interaction within local event window around frame "
+                f"{event.anchor_frame} (local_d_norm="
+                f"{f'{local_d_norm:.2f}' if local_d_norm is not None else 'None'}).",
+            )
+
         # Close-passing / occlusion guard: spatial overlap without motion disruption.
         post_ratio_a = event.post_speed_ratio_a
         post_ratio_b = event.post_speed_ratio_b
@@ -253,23 +482,57 @@ class TrajectoryVerifier:
             )
 
         # Primary kinematic score (spatial support EXCLUDED first).
+        # Pair-aware blending prevents one vehicle alone from generating full
+        # deceleration, heading, or persistence credit for an unrelated partner.
         closing_score = clamp01(
             event.closing_rate_norm / self.pair_cfg.closing_rate_full_scale
         )
         speed_drop_score = event.combined_speed_drop
-        persistence_score = event.best_post_abnormal_ratio
-        decel_score = (
-            clamp01(event.max_decel_norm / self.pair_cfg.decel_full_scale_norm)
-            if event.max_decel_norm is not None
+        persistence_score = self._pair_blend(
+            event.post_abnormal_ratio_a, event.post_abnormal_ratio_b
+        )
+        decel_a_s = (
+            clamp01(event.max_decel_norm_a / self.pair_cfg.decel_full_scale_norm)
+            if event.max_decel_norm_a is not None
             else None
         )
-        heading_score = (
-            clamp01(
-                event.max_heading_change_deg / self.pair_cfg.heading_full_scale_deg
-            )
-            if event.max_heading_change_deg is not None
+        decel_b_s = (
+            clamp01(event.max_decel_norm_b / self.pair_cfg.decel_full_scale_norm)
+            if event.max_decel_norm_b is not None
             else None
         )
+        decel_score = self._pair_blend(decel_a_s, decel_b_s)
+        head_a_s = (
+            clamp01(event.max_heading_change_deg_a / self.pair_cfg.heading_full_scale_deg)
+            if event.max_heading_change_deg_a is not None
+            else None
+        )
+        head_b_s = (
+            clamp01(event.max_heading_change_deg_b / self.pair_cfg.heading_full_scale_deg)
+            if event.max_heading_change_deg_b is not None
+            else None
+        )
+        heading_score = self._pair_blend(head_a_s, head_b_s)
+
+        inv_a, resp_a = self._pair_track_involvement(
+            pre_med=event.pre_med_speed_norm_a,
+            post_med=event.post_med_speed_norm_a,
+            speed_drop=event.speed_drop_a,
+            max_decel_norm=event.max_decel_norm_a,
+            max_accel_norm=event.max_accel_norm_a,
+            max_heading_deg=event.max_heading_change_deg_a,
+            post_abnormal_ratio=event.post_abnormal_ratio_a,
+        )
+        inv_b, resp_b = self._pair_track_involvement(
+            pre_med=event.pre_med_speed_norm_b,
+            post_med=event.post_med_speed_norm_b,
+            speed_drop=event.speed_drop_b,
+            max_decel_norm=event.max_decel_norm_b,
+            max_accel_norm=event.max_accel_norm_b,
+            max_heading_deg=event.max_heading_change_deg_b,
+            post_abnormal_ratio=event.post_abnormal_ratio_b,
+        )
+        mutual_involvement = min(inv_a, inv_b)
 
         primary_values: Dict[str, Optional[float]] = {
             "closing": closing_score,
@@ -328,6 +591,20 @@ class TrajectoryVerifier:
                 components=components,
             )
 
+        # Pair-specific involvement guard: both vehicles must show at least
+        # minimal local kinematic response (deceleration, forward push/accel,
+        # heading deflection, or speed change) so an uninvolved bystander cannot
+        # inherit another vehicle's collision signature.
+        if not (resp_a and resp_b) or mutual_involvement < 0.15:
+            return _decide(
+                VerificationOutcome.REJECTED,
+                f"Unilateral motion rejected: partner track lacked local collision "
+                f"response (involvement A={inv_a:.2f}/resp={resp_a}, "
+                f"B={inv_b:.2f}/resp={resp_b}).",
+                score=primary_score,
+                components=components,
+            )
+
         # Temporal persistence guard for post-interaction abnormal slowing.
         min_persist_frames = min_required_frames(
             self.config.min_persist_frames, self.config.min_persist_seconds, fps
@@ -338,15 +615,16 @@ class TrajectoryVerifier:
             and persist_ratio >= self.config.min_persist_ratio
         )
 
-        # Supporting spatial score ONLY counted when primary kinematics qualify.
+        # Supporting spatial score computed from local event-window geometry
+        # and ONLY counted when primary kinematics qualify.
         prox_support = (
-            clamp01(1.0 - event.min_d_norm / self.pair_cfg.proximity_support_scale_d_norm)
-            if event.min_d_norm is not None
+            clamp01(1.0 - local_d_norm / self.pair_cfg.proximity_support_scale_d_norm)
+            if local_d_norm is not None
             else 0.0
         )
         iou_support = (
-            clamp01(event.max_iou / self.pair_cfg.iou_support_scale)
-            if event.max_iou is not None
+            clamp01(local_max_iou / self.pair_cfg.iou_support_scale)
+            if local_max_iou is not None
             else 0.0
         )
         spatial_support = max(prox_support, iou_support)
@@ -359,6 +637,12 @@ class TrajectoryVerifier:
             components["spatial_support"] = spatial_support
         else:
             final_score = primary_score
+
+        # Attach pair-specific diagnostics for competing-pair ranking.
+        components["involvement_a"] = inv_a
+        components["involvement_b"] = inv_b
+        components["mutual_involvement"] = mutual_involvement
+        components["spatial_quality"] = spatial_support
 
         detail = self._format_components(components)
         if event.class_change_warning:
@@ -449,8 +733,14 @@ class TrajectoryVerifier:
                 event=event,
             )
 
-        # Suppress if already explained by a confirmed multi-vehicle incident.
-        if self.is_suppressed_by_pair(event.track_id, event.anchor_frame):
+        # Suppress if already explained by a confirmed multi-vehicle incident
+        # (matches overlapping event windows, not just strict anchor containment).
+        if self.is_suppressed_by_pair(
+            event.track_id,
+            event.anchor_frame,
+            start_frame=event.analysis_start_frame,
+            end_frame=event.analysis_end_frame,
+        ):
             return _decide(
                 VerificationOutcome.REJECTED,
                 "Suppressed: track already attributed to a confirmed multi-vehicle incident in this window.",
@@ -584,6 +874,20 @@ class TrajectoryVerifier:
             )
 
         if score >= self.config.sv_confirm_threshold:
+            ambiguous_note = self.get_ambiguous_pair_match(
+                event.track_id,
+                event.anchor_frame,
+                start_frame=event.analysis_start_frame,
+                end_frame=event.analysis_end_frame,
+            )
+            if ambiguous_note is not None:
+                return _decide(
+                    VerificationOutcome.INSUFFICIENT_EVIDENCE,
+                    f"Held as unverified candidate instead of SINGLE_VEHICLE: "
+                    f"{ambiguous_note} ({detail}).",
+                    score=score,
+                    components=components,
+                )
             return _decide(
                 VerificationOutcome.CONFIRMED,
                 f"Confirmed single-vehicle event (score={score:.2f} >= {self.config.sv_confirm_threshold}, "
